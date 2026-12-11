@@ -47,8 +47,11 @@ export async function writeReadable(readable, file, signal, onChunk, { throttle,
       signal.throwIfAborted();
       let timer;
       const timeout = new Promise((_, reject) => {
+        // Must stay ref'd — see watchedChunks in core/http.mjs: an unref'd
+        // stall timer lets the event loop drain before it can fire, so a
+        // stalled SABR stream would hang (or cancel its test) instead of
+        // failing. Cleared on every chunk, so it never leaks.
         timer = setTimeout(() => reject(Object.assign(new Error(`SABR transfer stalled: no data received for ${Math.round(timeoutMs / 1000)} seconds.`), { retryable: false })), timeoutMs);
-        timer.unref?.();
       });
       let result;
       try {

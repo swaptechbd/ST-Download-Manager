@@ -68,7 +68,11 @@ of v0.1.6 is fixed.
 - **Paired resume (M3), SABR retry (M4):** paired tracks resume from
   their ranges; SABR no longer wipes its parts directory and retries.
 - **Stall watchdog (M5):** 120 s inactivity watchdog on transfers; the
-  YouTube path now has a 2 h timeout instead of none.
+  YouTube path now has a 2 h timeout instead of none. The watchdog
+  timers are ref'd (not `unref`'d): an unref'd timer let the event loop
+  drain before a stalled stream could fail, which cancelled the M5/M6
+  tests on Windows CI — a stalled transfer now deterministically fails
+  instead of hanging or being cancelled.
 - **Size cap (M6):** 1 TiB hard cap plus free-space checks.
 - **403 handling (M7):** only 429/503 with `Retry-After` count as a
   capacity signal; the connection limit now expires after 60 s.

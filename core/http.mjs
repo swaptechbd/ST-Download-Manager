@@ -85,8 +85,12 @@ export async function* watchedChunks(stream, { signal, timeoutMs = INACTIVITY_TI
       signal?.throwIfAborted();
       let timer;
       const timeout = new Promise((_, reject) => {
+        // The watchdog timer must stay ref'd: it is the only thing that can
+        // settle the race when the stream stalls forever, and an unref'd
+        // timer lets the event loop drain first (node:test then cancels
+        // the test with "event loop has already resolved"). It is cleared
+        // on every chunk, so it never leaks.
         timer = setTimeout(() => reject(Object.assign(new Error(`Transfer stalled: no data received for ${Math.round(timeoutMs / 1000)} seconds.`), { retryable: false })), timeoutMs);
-        timer.unref?.();
       });
       let result;
       try {
