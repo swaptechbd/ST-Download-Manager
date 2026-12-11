@@ -88,8 +88,11 @@ export async function downloadYoutube({url,formatKey,directory,signal,onProgress
   const args=['--newline','--progress','--progress-delta','0.5','--progress-template','download:ADPROGRESS:%(progress)j','--ffmpeg-location',ffmpeg.replace('app.asar','app.asar.unpacked'),'-f',audio?choice.youtubeFormat.slice(6):choice.youtubeFormat,'-o',path.join(directory,'media.%(ext)s')];
   if(speedLimitKbps)args.push('--limit-rate',String(speedLimitKbps*1024));
   args.push(...(audio?['--extract-audio','--audio-format','mp3']:['--merge-output-format','mp4']),youtubeUrl(url));
+  // M5: a download must never run forever. Two hours is enough for a large
+  // video even on a slow link; a stalled yt-dlp process is killed instead
+  // of holding a download slot indefinitely (previously timeout: 0).
   const finished=new Map();let completedBytes=0;
-  await run(args,{signal,timeout:0,onLine:line=>{
+  await run(args,{signal,timeout:2*60*60*1000,onLine:line=>{
     if(!line.startsWith('ADPROGRESS:'))return;
     try {
       const p=JSON.parse(line.slice(11));const key=p.filename||p.tmpfilename||'media';

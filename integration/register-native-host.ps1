@@ -9,8 +9,8 @@ $resolvedHost = (Resolve-Path -LiteralPath $HostPath).Path
 if ($Browser -eq 'Firefox') {
   if ($ExtensionId -notmatch '^[A-Za-z0-9@._{}-]+$') { throw 'Invalid Firefox extension ID.' }
 } elseif ($ExtensionId -notmatch '^[a-p]{32}$') { throw 'Chrome and Edge IDs must contain 32 letters a-p. Copy the ID from the extensions page.' }
-$hostName = 'com.awesome.downloader'
-$installDirectory = Join-Path $env:USERPROFILE '.ST Download Manager\NativeMessaging'
+$hostName = 'com.swaptech.stdownloadmanager'
+$installDirectory = Join-Path $env:APPDATA 'ST Download Manager\NativeMessaging'
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
 $manifestName = if ($Browser -eq 'Opera') { 'Chrome' } else { $Browser }
 $manifestPath = Join-Path $installDirectory "$manifestName.json"
@@ -20,12 +20,8 @@ elseif ($Browser -eq 'Edge') { $manifest.allowed_origins = @("chrome-extension:/
 elseif ($Browser -eq 'Brave') { $manifest.allowed_origins = @("chrome-extension://$ExtensionId/"); $key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName" }
 else { $manifest.allowed_origins = @("chrome-extension://$ExtensionId/"); $key = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName" }
 $priorContent = if (Test-Path -LiteralPath $manifestPath) { Get-Content -LiteralPath $manifestPath -Raw } else { $null }
-if ($priorContent -and $Browser -ne 'Firefox') {
-  try {
-    $prior = $priorContent | ConvertFrom-Json
-    $manifest.allowed_origins = @($prior.allowed_origins) + @($manifest.allowed_origins) | Where-Object { $_ -match '^chrome-extension://[a-p]{32}/$' } | Select-Object -Unique
-  } catch { }
-}
+# H16: allowed_origins is exactly this extension. Uninstalled extensions
+# keep no access; the desktop rescan prunes stale origins the same way.
 $newContent = $manifest | ConvertTo-Json -Depth 5
 if (Test-Path -LiteralPath $manifestPath) {
   if ((Get-Content -LiteralPath $manifestPath -Raw).Trim() -ne $newContent.Trim()) {

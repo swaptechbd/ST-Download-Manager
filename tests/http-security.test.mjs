@@ -38,6 +38,7 @@ test('redirect loops stop within the bounded request budget', { timeout: 7000 },
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   await assert.rejects(request(`http://127.0.0.1:${server.address().port}/loop`, {
+    allowPrivateHosts: true,
     signal: AbortSignal.timeout(5000)
   }), /Too many redirects/);
   assert.equal(count, 11);

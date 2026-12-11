@@ -831,3 +831,67 @@ body.progress-window .connections-scroll {
   line-height: 18px !important;
   box-sizing: border-box !important;
 }
+
+/* ==========================================================================
+   M13: DARK THEME — the toggle sets [data-theme="dark"] on <html>; these
+   rules make it real instead of leaving every surface hardcoded white.
+   ========================================================================== */
+
+html[data-theme="dark"] {
+  --bg-app: #0f172a;
+  --bg-window: #1e293b;
+  --bg-sidebar: #16213a;
+  --bg-hover: #1d4ed8;
+  --bg-active: #1e40af;
+  --border-subtle: #334155;
+  --border-strong: #475569;
+  --text-main: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --primary: #38bdf8;
+  --primary-hover: #7dd3fc;
+  --success: #4ade80;
+  --danger: #f87171;
+  color-scheme: dark;
+}
+
+html[data-theme="dark"] body { background-color: var(--bg-app); color: var(--text-main); }
+html[data-theme="dark"] .toolbar { background: var(--bg-window); border-bottom-color: var(--border-subtle); }
+html[data-theme="dark"] .tool { color: var(--text-secondary); }
+html[data-theme="dark"] .tool:hover:not(:disabled) { background: #1e3a5f; border-color: #1d4ed8; color: var(--primary); }
+html[data-theme="dark"] .tool:active:not(:disabled) { background: var(--bg-active); }
+html[data-theme="dark"] .categories { background: var(--bg-sidebar); border-right-color: var(--border-subtle); }
+html[data-theme="dark"] .tree-item { color: var(--text-secondary); }
+html[data-theme="dark"] .tree-item:hover { background: #1e293b; color: var(--text-main); }
+html[data-theme="dark"] .tree-item.selected { background: #0c4a6e; color: #7dd3fc; }
+html[data-theme="dark"] .main-pane { background: var(--bg-window); }
+html[data-theme="dark"] thead { background: #16213a; box-shadow: 0 1px 0 var(--border-subtle); }
+html[data-theme="dark"] th { color: var(--text-secondary); border-right-color: var(--border-subtle); }
+html[data-theme="dark"] td { color: var(--text-main); border-bottom-color: var(--border-subtle); border-right-color: #1e293b; }
+html[data-theme="dark"] .download-row:hover td { background: #16213a; }
+html[data-theme="dark"] .download-row.selected td { background: #0c4a6e; color: #7dd3fc; }
+html[data-theme="dark"] .list-search { background: var(--bg-sidebar); border-top-color: var(--border-subtle); }
+html[data-theme="dark"] .list-search input { background: #0f172a; border-color: var(--border-strong); color: var(--text-main); }
+html[data-theme="dark"] .status-bar { background: #16213a; border-top-color: var(--border-subtle); color: var(--text-secondary); }
+html[data-theme="dark"] dialog[open] { background: var(--bg-window) !important; border-color: var(--border-strong) !important; color: var(--text-main); }
+html[data-theme="dark"] dialog[open]::backdrop { background: rgba(2, 6, 23, 0.6) !important; }
+html[data-theme="dark"] .dialog-title { background: #16213a !important; border-bottom-color: var(--border-subtle) !important; }
+html[data-theme="dark"] .dialog-title strong { color: var(--text-main) !important; }
+html[data-theme="dark"] .dialog-footer { background: #16213a !important; border-top-color: var(--border-subtle) !important; }
+html[data-theme="dark"] input, html[data-theme="dark"] textarea, html[data-theme="dark"] select { background: #0f172a !important; border-color: var(--border-strong) !important; color: var(--text-main) !important; }
+html[data-theme="dark"] .button, html[data-theme="dark"] .small-button { background: #1e293b !important; border-color: var(--border-strong) !important; color: var(--text-main) !important; }
+html[data-theme="dark"] .button:hover, html[data-theme="dark"] .small-button:hover { background: #334155 !important; }
+html[data-theme="dark"] .button.primary { background: #0284c7 !important; color: #fff !important; }
+html[data-theme="dark"] .details-content { background: #0f172a !important; border-color: var(--border-subtle) !important; }
+html[data-theme="dark"] .details-content dt { color: var(--text-secondary) !important; }
+html[data-theme="dark"] .details-content dd { color: var(--text-main) !important; }
+html[data-theme="dark"] .connections-table th { background: #16213a !important; }
+html[data-theme="dark"] .connections-table td { border-bottom-color: #1e293b !important; }
+html[data-theme="dark"] body.progress-window, html[data-theme="dark"] body.review-window { background: #0f172a !important; }
+html[data-theme="dark"] body.progress-window #details-dialog { background: #0f172a !important; }
+html[data-theme="dark"] body.review-window #add-dialog { background: var(--bg-window) !important; }
+html[data-theme="dark"] .completed-summary { background: #052e16 !important; border-color: #166534 !important; color: #86efac !important; }
+html[data-theme="dark"] .completed-field input { background: #0f172a !important; }
+html[data-theme="dark"] #st-playlist-dlg { background: var(--bg-window) !important; border-color: var(--border-strong) !important; }
+html[data-theme="dark"] #st-theme-toggle { background: #1e293b; color: var(--text-main); border: 1px solid var(--border-strong); }
+html[data-theme="dark"] .notification { background: #1e293b; color: var(--text-main); border: 1px solid var(--border-strong); }

@@ -49,7 +49,7 @@ async function fixture(t, options = {}) {
     } else res.end(data.subarray(start, end + 1));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30 }).init();
+  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30, allowPrivateHosts: true }).init();
   t.after(async () => { await engine.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await fs.rm(root, { recursive: true, force: true }); });
   return { engine, data, ranges, root, url: `http://127.0.0.1:${server.address().port}` };
 }
@@ -103,7 +103,7 @@ test('canceling discovery during Retry-After prevents every later retry', async 
     setTimeout(() => controller.abort(), 20);
     return true;
   } });
-  await assert.rejects(probe(f.url + '/file.bin', {}, controller.signal), { name: 'AbortError' });
+  await assert.rejects(probe(f.url + '/file.bin', {}, controller.signal, { allowPrivateHosts: true }), { name: 'AbortError' });
   await delay(1100);
   assert.equal(requests, 1);
 });
@@ -116,7 +116,7 @@ test('permanent discovery rejection does not consume transient retry budget', as
     res.end();
     return true;
   } });
-  await assert.rejects(probe(f.url + '/file.bin', {}, new AbortController().signal), /HTTP 403/);
+  await assert.rejects(probe(f.url + '/file.bin', {}, new AbortController().signal, { allowPrivateHosts: true }), /HTTP 403/);
   assert.deepEqual(methods, ['HEAD', 'GET'], 'one HEAD and one compatibility GET, with no retries');
 });
 
@@ -235,7 +235,7 @@ test('non-range server downloads sequentially and queue/scheduled history surviv
   assert.equal(digest(await fs.readFile(d.path)), digest(f.data)); assert.equal(d.connections, 1);
   await f.engine.add({ url: `${f.url}/file.bin`, scheduledAt: new Date(Date.now() + 60000).toISOString() });
   await f.engine.close();
-  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads') }).init();
+  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads'), allowPrivateHosts: true }).init();
   t.after(() => restored.close()); assert.equal(restored.downloads[1].status, 'scheduled'); assert.equal(restored.downloads[0].status, 'complete');
   await restored.close();
 });
@@ -255,7 +255,7 @@ test('direct files whose CDN rejects or omits HEAD metadata use a ranged GET pro
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await fs.rm(root, { recursive: true, force: true }); });
-  const info = await probe(`http://127.0.0.1:${server.address().port}/coursera.mp4`, {}, new AbortController().signal);
+  const info = await probe(`http://127.0.0.1:${server.address().port}/coursera.mp4`, {}, new AbortController().signal, { allowPrivateHosts: true });
   assert.equal(info.total, data.length);
   assert.equal(info.ranges, true);
   assert.equal(info.validator, '"probe-1"');
@@ -273,7 +273,7 @@ test('probe retries transient HEAD failures and honours Retry-After', async t =>
     return false;
   } });
   const started = Date.now();
-  const info = await probe(`${f.url}/file.bin`, {}, new AbortController().signal);
+  const info = await probe(`${f.url}/file.bin`, {}, new AbortController().signal, { allowPrivateHosts: true });
   assert.equal(info.total, f.data.length);
   assert.equal(headRequests, 2);
   assert.ok(Date.now() - started >= 900, 'probe must not retry before Retry-After');
@@ -298,7 +298,7 @@ test('probe retries transient ranged discovery failures and honours Retry-After'
     return false;
   } });
   const started = Date.now();
-  const info = await probe(`${f.url}/file.bin`, {}, new AbortController().signal);
+  const info = await probe(`${f.url}/file.bin`, {}, new AbortController().signal, { allowPrivateHosts: true });
   assert.equal(info.total, f.data.length);
   assert.equal(info.ranges, true);
   assert.equal(rangedRequests, 2);
@@ -318,7 +318,7 @@ test('probe stops after its bounded transient retry budget', async t => {
     return false;
   } });
   await assert.rejects(
-    probe(`${f.url}/file.bin`, {}, new AbortController().signal),
+    probe(`${f.url}/file.bin`, {}, new AbortController().signal, { allowPrivateHosts: true }),
     /HTTP 503 after 4 probe attempts/
   );
   assert.equal(headRequests, 4);
@@ -335,7 +335,7 @@ test('probe stops rather than violating a long Retry-After cooldown', async t =>
     return true;
   } });
   await assert.rejects(
-    probe(`${f.url}/file.bin`, {}, new AbortController().signal),
+    probe(`${f.url}/file.bin`, {}, new AbortController().signal, { allowPrivateHosts: true }),
     /longer cooldown.*3600 seconds/
   );
   assert.equal(headRequests, 1);
@@ -385,7 +385,7 @@ test('a failed zero-length HEAD is not converted to an empty-file success', asyn
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   await assert.rejects(
-    probe(`http://127.0.0.1:${server.address().port}/forbidden`, {}, new AbortController().signal),
+    probe(`http://127.0.0.1:${server.address().port}/forbidden`, {}, new AbortController().signal, { allowPrivateHosts: true }),
     /Server returned HTTP 403\./
   );
 });
@@ -398,7 +398,7 @@ test('probe fallback to ranged GET reports actual failure status when HEAD retur
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   await assert.rejects(
-    probe(`http://127.0.0.1:${server.address().port}/notfound.mp4`, {}, new AbortController().signal),
+    probe(`http://127.0.0.1:${server.address().port}/notfound.mp4`, {}, new AbortController().signal, { allowPrivateHosts: true }),
     /Server returned HTTP 404\./
   );
 });
@@ -454,7 +454,7 @@ test('restart recovers paused offsets from actual disk files', async t => {
   const [id] = await f.engine.add({ url: `${f.url}/file.bin` });
   await until(() => f.engine.downloads[0].downloaded > 100000);
   await f.engine.close();
-  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads'), tickMs: 30 }).init();
+  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads'), tickMs: 30, allowPrivateHosts: true }).init();
   try {
     assert.equal(restored.downloads[0].status, 'paused');
     await restored.action(id, 'resume');
@@ -497,7 +497,7 @@ test('HTTP 416 on a ranged request retries as one plain GET', async t => {
   assert.equal(digest(await fs.readFile(d.path)), digest(f.data));
 });
 
-test('connection-limited hosts restart once and remember one connection for that origin', async t => {
+test('capacity-limited hosts restart once on 429 with Retry-After, then lift the limit after success', async t => {
   let active = 0, rejected = 0, fullRangeRestarts = 0, firstComplete = false;
   const rangesByPath = new Map();
   const f = await fixture(t, { intercept: (req, res) => {
@@ -508,7 +508,9 @@ test('connection-limited hosts restart once and remember one connection for that
     rangesByPath.set(req.url, seen);
     if (!firstComplete && req.url === '/file.bin' && active >= 2) {
       rejected++;
-      res.writeHead(403);
+      // M7: capacity is signalled by 429 (or 503) WITH a Retry-After,
+      // never by 403 -- a 403 here would be a permanent refusal.
+      res.writeHead(429, { 'retry-after': '1' });
       res.end();
       return true;
     }
@@ -538,7 +540,7 @@ test('connection-limited hosts restart once and remember one connection for that
 
   const [firstId] = await f.engine.add({ url: `${f.url}/file.bin` });
   const first = f.engine.downloads.find(d => d.id === firstId);
-  await until(() => ['complete', 'error'].includes(first.status));
+  await until(() => ['complete', 'error'].includes(first.status), 12000);
   assert.equal(first.status, 'complete', first.error);
   assert.ok(rejected > 0, 'fixture must reject excess parallel connections');
   assert.equal(fullRangeRestarts, 1);
@@ -550,8 +552,10 @@ test('connection-limited hosts restart once and remember one connection for that
   const second = f.engine.downloads.find(d => d.id === secondId);
   await until(() => ['complete', 'error'].includes(second.status));
   assert.equal(second.status, 'complete', second.error);
-  assert.equal(second.connections, 1);
-  assert.deepEqual(rangesByPath.get('/second.bin'), [[0, f.data.length - 1]]);
+  // M7: the one-connection limit is lifted once a download succeeds, so
+  // the next download to the same origin uses full concurrency again.
+  assert.ok(second.connections > 1);
+  assert.ok(rangesByPath.get('/second.bin').length > 1);
   assert.equal(digest(await fs.readFile(second.path)), digest(f.data));
 
   const otherRanges = [];
@@ -637,7 +641,8 @@ test('a server that accepts ranges only from byte zero restarts as one full rang
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
     if (start !== 0) {
       rejected++;
-      res.writeHead(403);
+      // M7: the capacity signal is 429 with Retry-After, not 403.
+      res.writeHead(429, { 'retry-after': '1' });
       res.end();
       return true;
     }
@@ -652,7 +657,7 @@ test('a server that accepts ranges only from byte zero restarts as one full rang
   } });
   await f.engine.add({ url: `${f.url}/file.bin` });
   const d = f.engine.downloads[0];
-  await until(() => ['complete', 'error'].includes(d.status));
+  await until(() => ['complete', 'error'].includes(d.status), 12000);
   assert.equal(d.status, 'complete', d.error);
   assert.ok(rejected > 0);
   assert.equal(fullRangeRestarts, 1);
@@ -696,7 +701,7 @@ test('a range-required server can reject nonzero starts with HTTP 416', async t 
   assert.equal(digest(await fs.readFile(d.path)), digest(f.data));
 });
 
-test('a failed one-connection restart surfaces the HTTP error without publishing a file', async t => {
+test('a permanent 403 on byte ranges fails without a one-connection restart', async t => {
   let fullRangeAttempts = 0;
   const f = await fixture(t, { intercept: (req, res) => {
     if (req.method !== 'GET' || !req.headers.range) return false;
@@ -710,6 +715,8 @@ test('a failed one-connection restart surfaces the HTTP error without publishing
       res.end(f.data.subarray(start, end + 1));
       return true;
     }
+    // M7: a 403 is a permanent refusal, not a capacity signal -- the
+    // engine must surface it, not restart as one connection.
     if (start === 0) fullRangeAttempts++;
     res.writeHead(403);
     res.end();
@@ -719,7 +726,7 @@ test('a failed one-connection restart surfaces the HTTP error without publishing
   const d = f.engine.downloads[0];
   await until(() => d.status === 'error');
   assert.match(d.error, /HTTP 403/);
-  assert.equal(fullRangeAttempts, 1);
+  assert.equal(fullRangeAttempts, 0, 'a 403 must never trigger a full-range adaptive restart');
   assert.equal(d.path, null);
   const outputs = await fs.readdir(path.join(f.root, 'downloads')).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error));
   assert.deepEqual(outputs, []);
@@ -731,7 +738,8 @@ test('cancelling the adaptive one-connection restart removes its partial output'
     if (req.method !== 'GET' || !req.headers.range) return false;
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range).map(Number);
     if (start !== 0) {
-      res.writeHead(403);
+      // M7: the capacity signal is 429 with Retry-After, not 403.
+      res.writeHead(429, { 'retry-after': '1' });
       res.end();
       return true;
     }
@@ -757,7 +765,7 @@ test('cancelling the adaptive one-connection restart removes its partial output'
   } });
   const [id] = await f.engine.add({ url: `${f.url}/file.bin` });
   const d = f.engine.downloads[0];
-  await until(() => fullRangeStarted && d.segments.length === 1 && d.downloaded > 100000);
+  await until(() => fullRangeStarted && d.segments.length === 1 && d.downloaded > 100000, 12000);
   await f.engine.action(id, 'cancel');
   assert.equal(d.status, 'cancelled');
   assert.equal(d.path, null);
@@ -920,7 +928,7 @@ test('plain fallback after a cross-origin redirect never forwards request creden
     res.end();
   });
   await new Promise(resolve => redirector.listen(0, '127.0.0.1', resolve));
-  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30 }).init();
+  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30, allowPrivateHosts: true }).init();
   t.after(async () => {
     await engine.close();
     for (const server of [target, redirector]) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
@@ -1102,7 +1110,7 @@ test('restarting mid-fallback discards the partial body and resumes to exact byt
   assert.ok(partial > 0 && partial < f.data.length);
   await f.engine.close();
   slow = false;
-  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads'), tickMs: 30 }).init();
+  const restored = await new DownloadEngine({ dataDirectory: path.join(f.root, 'state'), downloadDirectory: path.join(f.root, 'downloads'), tickMs: 30, allowPrivateHosts: true }).init();
   try {
     assert.equal(restored.downloads[0].status, 'paused');
     await restored.action(id, 'resume');
@@ -1142,7 +1150,7 @@ test('paired tracks mux real media from a range-only server', async t => {
   const videoServer = http.createServer(serve(video, '"pair-video-1"', () => seen.videoRanges++));
   const audioServer = http.createServer(serve(audio, '"pair-audio-1"', () => seen.audioRanges++));
   for (const server of [videoServer, audioServer]) await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30 }).init();
+  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs: 30, allowPrivateHosts: true }).init();
   t.after(async () => {
     await engine.close();
     for (const server of [videoServer, audioServer]) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }

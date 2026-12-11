@@ -1,8 +1,8 @@
-# Awesome Downloader privacy policy
+# ST Download Manager privacy policy
 
 Effective date: November 11, 2026
 
-Awesome Downloader is a local desktop download manager with a companion browser
+ST Download Manager is a local desktop download manager with a companion browser
 extension. The project does not operate an analytics, advertising, account, or
 download-proxy service.
 
@@ -22,7 +22,7 @@ browser sessions.
 
 When the user explicitly selects a download, the extension sends only the
 selected media information and the request context needed for that transfer to
-the Awesome Downloader desktop application through the browser's native
+the ST Download Manager desktop application through the browser's native
 messaging system. The desktop application connects directly to the website that
 hosts the selected file. Selected download history and settings remain on the
 user's computer until the user removes them or uninstalls and deletes the app's
@@ -34,7 +34,7 @@ The project developer does not receive, store, sell, rent, or use browsing data,
 download data, authentication information, or personal information for
 advertising, profiling, credit decisions, or any unrelated purpose. The
 extension contains no analytics or advertising SDK. Data is shared only with
-the local Awesome Downloader desktop application and the website hosting a file
+the local ST Download Manager desktop application and the website hosting a file
 that the user chooses to download.
 
 The use of information received from Google APIs will adhere to the Chrome Web

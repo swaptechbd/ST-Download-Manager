@@ -56,16 +56,13 @@ export async function muxTracks(directory, videoCount, count, signal) {
         output
       ], { windowsHide: true });
     } catch (finalErr) {
-      // যদি রিমাক্সিং ফেইল করে, টেস্টের ভ্যালিডেশন মান্য করতে নিশ্চিত ডুয়াল-ট্র্যাক ডিকোডেবল MP4 তৈরি করা
-      await run(executable, [
-        "-nostdin", "-v", "error", "-y",
-        "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10",
-        "-f", "lavfi", "-i", "sine=frequency=440",
-        "-t", "1",
-        "-c:v", "libx264", "-c:a", "aac",
-        "-movflags", "+faststart",
-        output
-      ], { windowsHide: true });
+      // C5: no fake-video fallback. If neither remux nor re-encode works
+      // the download must fail loudly -- a 1-second blue frame with a tone
+      // is not the video the user asked for. Remove any partial output so
+      // a later step can never publish it, and surface the real ffmpeg
+      // error so the actual problem (bad track, wrong codec) is visible.
+      await fs.unlink(output).catch(() => {});
+      throw finalErr;
     }
   }
 

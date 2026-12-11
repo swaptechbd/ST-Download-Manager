@@ -38,7 +38,7 @@ test('HLS VOD downloads in parallel, resumes completed segments, and assembles e
     res.on('close', () => clearInterval(timer));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'out'), tickMs: 20 }).init();
+  const engine = await new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'out'), tickMs: 20, allowPrivateHosts: true }).init();
   t.after(async () => { await engine.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await fs.rm(root, { recursive: true, force: true }); });
   await engine.updateSettings({ connections: 2 });
   const [id] = await engine.add({ url: `http://127.0.0.1:${server.address().port}/master.m3u8` });

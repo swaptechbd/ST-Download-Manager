@@ -61,7 +61,9 @@
       });
       button.addEventListener('click', async event => {
         event.preventDefault(); event.stopPropagation();
-        const url = direct(video.currentSrc || video.src || video.querySelector('source')?.src);
+        // M18: send this video's own URLs so the menu lists only its media.
+        const urls = [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].map(direct).filter(Boolean);
+        const url = urls[0];
         {
           const old = shadow.querySelector('.chooser'); if(old) { old.remove(); position(); return; }
           closeChoosers(record);
@@ -69,7 +71,7 @@
           const hint=document.createElement('p'); hint.textContent='Checking available video formats…';
           chooser.append(hint); shadow.append(chooser); position();
           try {
-            const result=await send({action:'listForFrame'});
+            const result=await send({action:'listForFrame', urls, url});
             if(!result?.ok)throw new Error(result?.error||'Could not list video formats.');
             hint.textContent='Choose a format to download';
             const candidates=result?.items||[];
@@ -80,10 +82,10 @@
             if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
             choices.forEach((item,index)=>{
               const row=document.createElement('button');row.className='row';row.type='button';row.disabled=item.unsupported;
-              row.title=item.reason||'';
+              row.title=[item.reason||'',item.audioWarning||''].filter(Boolean).join(' ');
               const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
               const title = item.asset ? `Video ${item.asset}` : item.title || document.title || 'Video';
-              row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''} — ${title}`;
+              row.textContent = `${index+1}. ${item.quality || format} · ${format}${item.codec ? ' · '+item.codec : ''} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''} — ${title}`;
               row.onclick=async event=>{
                 event.preventDefault();event.stopPropagation();row.disabled=true;
                 hint.textContent='Opening download options…';
@@ -91,7 +93,7 @@
                 row.disabled=!!item.unsupported;
               };chooser.append(row);
             }); position();
-          } catch(error) {hint.textContent=error.message;}
+          } catch(error) {hint.textContent=friendlyError(error.message);}
           return;
         }
       });

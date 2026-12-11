@@ -4,6 +4,15 @@
     const lines=text.split(/\r?\n/).slice(0,20000), variants=[];
     const attributes=line=>{const values={}; const regex=/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;let match;while((match=regex.exec(line))) values[match[1]]=match[2].replace(/^"|"$/g,'');return values;};
     const externalAudio=new Map();
+    // M17: a media playlist that is still live (no #EXT-X-ENDLIST) or
+    // encrypted (#EXT-X-KEY) is not downloadable — label it unsupported here
+    // so the popup/menu shows the reason instead of failing after the click.
+    // A master playlist cannot tell whether its variants are live/encrypted
+    // without fetching each one, so only the fetched manifest itself is judged.
+    const encrypted=lines.some(line=>line.startsWith('#EXT-X-KEY:'));
+    const isMediaPlaylist=lines.some(line=>line.startsWith('#EXTINF:'));
+    const live=isMediaPlaylist&&!lines.some(line=>line.startsWith('#EXT-X-ENDLIST'));
+    const blockedReason=encrypted?'Encrypted HLS streams are not supported.':live?'Live HLS streams are not supported.':'';
     for(const a of lines.filter(line=>line.startsWith('#EXT-X-MEDIA:')).map(attributes)) {
       if(a.TYPE==='AUDIO'&&a.URI&&a['GROUP-ID']&&(!externalAudio.has(a['GROUP-ID'])||a.DEFAULT==='YES')) {
         try { const u=new URL(a.URI,baseUrl); if(/^https?:$/.test(u.protocol)&&!u.username&&!u.password) externalAudio.set(a['GROUP-ID'],u.href); }catch{}
@@ -17,9 +26,9 @@
       const resolution=/^(\d{1,5})x(\d{1,5})$/i.exec(a.RESOLUTION||'');
       const bitrate=Number(a['AVERAGE-BANDWIDTH']||a.BANDWIDTH)||0;
       const separateAudio=!!a.AUDIO&&externalAudio.has(a.AUDIO);
-      variants.push({url:url.href,audioUrl:externalAudio.get(a.AUDIO),quality:resolution?`${resolution[2]}p`:'',bitrate:Number.isSafeInteger(bitrate)&&bitrate>0?bitrate:0,codecs:(a.CODECS||'').slice(0,200),mime:'application/vnd.apple.mpegurl',format:'HLS',separateAudio,unsupported:false,reason:''});
+      variants.push({url:url.href,audioUrl:externalAudio.get(a.AUDIO),quality:resolution?`${resolution[2]}p`:'',bitrate:Number.isSafeInteger(bitrate)&&bitrate>0?bitrate:0,codecs:(a.CODECS||'').slice(0,200),mime:'application/vnd.apple.mpegurl',format:'HLS',separateAudio,unsupported:!!blockedReason,reason:blockedReason});
     }
-    if(!variants.length) variants.push({url:new URL(baseUrl).href,quality:'',bitrate:0,mime:'application/vnd.apple.mpegurl',format:'HLS',unsupported:false});
+    if(!variants.length) variants.push({url:new URL(baseUrl).href,quality:'',bitrate:0,mime:'application/vnd.apple.mpegurl',format:'HLS',unsupported:!!blockedReason,reason:blockedReason});
     for (const item of variants) if (item.codecs || item.quality || item.audioUrl) item.masterUrl=baseUrl;
     return variants;
   }

@@ -55,6 +55,13 @@
       clientVersion:ytcfg?.get?.('INNERTUBE_CONTEXT_CLIENT_VERSION')||ytcfg?.data_?.INNERTUBE_CONTEXT_CLIENT_VERSION||'',formats
     });
   }
+  // M20: VP9/AV1 arrive in MP4 as well as WebM containers, and other-language
+  // audio tracks are real formats — none of them may be dropped from the list.
+  const codecOf=f=>{const m=/codecs="([^"]*)"/i.exec(f.mimeType||'');const c=(m?.[1]||'').split(',')[0].trim().toLowerCase();if(c.startsWith('avc'))return 'AVC';if(c.startsWith('vp09')||c==='vp9')return 'VP9';if(c.startsWith('vp8'))return 'VP8';if(c.startsWith('av01'))return 'AV1';return '';};
+  const isVideo=f=>/^video\/(mp4|webm)/i.test(f.mimeType);
+  const isAudio=f=>/^audio\/(mp4|webm)/i.test(f.mimeType);
+  const isMp4=f=>/\/(mp4)/i.test(f.mimeType);
+  const containerLabel=f=>/^video\/webm/i.test(f.mimeType)||/^audio\/webm/i.test(f.mimeType)?'WebM':'MP4';
   function choices(data, observed = []) {
     if (!data) return [];
     const formats = data.formats.map(f => {
@@ -66,21 +73,39 @@
     }).filter(f=>f.url && (!new URL(f.url).searchParams.has('expire') || Number(new URL(f.url).searchParams.get('expire'))*1000>Date.now()+30000));
     const result=[], seen=new Set();
     const title=data.title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,170);
-    const audio=formats.filter(f=>/^audio\/mp4/i.test(f.mimeType) && (!f.audioTrack || f.audioTrack.audioIsDefault)).sort((a,b)=>b.bitrate-a.bitrate)[0];
-    for(const f of formats.filter(f=>/^video\/mp4/i.test(f.mimeType)&&f.height).sort((a,b)=>b.height-a.height||b.fps-a.fps||b.bitrate-a.bitrate)){
-      const muxed=f.audioQuality||/mp4a/i.test(f.mimeType);if(!muxed&&!audio)continue;
-      const key=f.height+':'+f.fps;if(seen.has(key))continue;seen.add(key);
-      result.push({url:f.url,audioUrl:muxed?undefined:audio.url,provider:'youtube',format:'MP4',outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate});
+    // Default audio first, then MP4 over WebM, then bitrate — so a paired video
+    // keeps the most compatible audio track.
+    const audios=formats.filter(isAudio).sort((a,b)=>((b.audioTrack?.audioIsDefault?1:0)-(a.audioTrack?.audioIsDefault?1:0))||((isMp4(b)?1:0)-(isMp4(a)?1:0))||b.bitrate-a.bitrate);
+    const audio=audios[0];
+    for(const f of formats.filter(f=>isVideo(f)&&f.height).sort((a,b)=>b.height-a.height||b.fps-a.fps||b.bitrate-a.bitrate)){
+      const muxed=f.audioQuality||/mp4a|opus|vorbis/i.test(f.mimeType);if(!muxed&&!audio)continue;
+      // Same height/fps in another container or codec is a different quality
+      // option (e.g. 1080p AVC vs 1080p VP9), not a duplicate.
+      const key=f.height+':'+f.fps+':'+f.mimeType.split(';')[0].toLowerCase()+':'+codecOf(f);if(seen.has(key))continue;seen.add(key);
+      // The desktop only accepts mp4/mp3 as outputFormat, so a WebM track is
+      // converted to MP4 there; the label still shows its real container.
+      result.push({url:f.url,audioUrl:muxed?undefined:audio.url,provider:'youtube',format:containerLabel(f),outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),codec:codecOf(f)||undefined,audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate});
     }
     if(audio)result.push({url:audio.url,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3'});
+    // Other-language (non-default) audio tracks get their own audio choices.
+    for(const f of audios.filter(f=>f!==audio&&f.audioTrack&&!f.audioTrack.audioIsDefault)){
+      result.push({url:f.url,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:f.audioTrack.id?`Audio · ${f.audioTrack.id}`:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3',bitrate:f.bitrate});
+    }
     if(!data.sabrUrl||!data.ustreamerConfig)return result;
+    // SABR stays MP4-only: the native host rejects non-MP4 SABR itags, but
+    // VP9/AV1 in an MP4 container are already included by the filter below.
     const sabrAudio=data.formats.filter(f=>/^audio\/mp4/i.test(f.mimeType)&&(!f.audioTrack||f.audioTrack.audioIsDefault)&&!f.isDrc&&!f.isVb).sort((a,b)=>b.bitrate-a.bitrate)[0];
     if(!sabrAudio)return result;
     for(const f of data.formats.filter(f=>/^video\/mp4/i.test(f.mimeType)&&f.height&&!f.audioQuality&&!/mp4a/i.test(f.mimeType)).sort((a,b)=>b.height-a.height||b.fps-a.fps||b.bitrate-a.bitrate)){
-      const key=f.height+':'+f.fps;if(seen.has(key))continue;seen.add(key);
-      result.push({url:data.sabrUrl,provider:'youtube',format:'MP4',outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate,sabrSelection:{videoItag:f.itag,audioItag:sabrAudio.itag}});
+      const key=f.height+':'+f.fps+':video/mp4:'+codecOf(f);if(seen.has(key))continue;seen.add(key);
+      result.push({url:data.sabrUrl,provider:'youtube',format:'MP4',outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),codec:codecOf(f)||undefined,audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate,sabrSelection:{videoItag:f.itag,audioItag:sabrAudio.itag}});
     }
     if(!result.some(item=>item.format==='MP3'))result.push({url:data.sabrUrl,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3',bitrate:sabrAudio.bitrate,sabrSelection:{audioItag:sabrAudio.itag}});
+    for(const f of data.formats.filter(f=>/^audio\/mp4/i.test(f.mimeType)&&f.audioTrack&&!f.audioTrack.audioIsDefault&&!f.isDrc&&!f.isVb).sort((a,b)=>b.bitrate-a.bitrate)){
+      const quality=f.audioTrack.id?`Audio · ${f.audioTrack.id}`:'Audio';
+      if(result.some(item=>item.format==='MP3'&&item.quality===quality))continue;
+      result.push({url:data.sabrUrl,provider:'youtube',format:'MP3',outputFormat:'mp3',quality,audioState:'Audio only',title:data.title,filename:title+'.mp3',bitrate:f.bitrate,sabrSelection:{audioItag:f.itag}});
+    }
     return result;
   }
   root.youtubeMedia={mediaUrl,sabrUrl,playerData,sanitizePlayer,choices};

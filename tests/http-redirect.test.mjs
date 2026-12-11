@@ -29,6 +29,7 @@ test('cross-origin redirects do not forward Referer or credentials', async t => 
   t.after(() => close(source));
 
   const response = await request(`http://127.0.0.1:${sourcePort}/start`, {
+    allowPrivateHosts: true,
     headers: {
       referer: 'https://private.example/account?session=do-not-forward',
       cookie: 'session=do-not-forward',

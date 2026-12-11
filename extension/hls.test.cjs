@@ -13,3 +13,11 @@ test('HLS parsing is bounded, rejects non-playlists, and retains VOD leaf identi
   assert.equal(parseHlsMaster(master,'https://example.com/a').length,20);
   assert.equal(parseHlsMaster('#EXTM3U\n#EXTINF:5,\nchunk.ts\n#EXT-X-ENDLIST','https://example.com/vod.m3u8')[0].url,'https://example.com/vod.m3u8');
 });
+test('live and encrypted HLS playlists are labelled unsupported, VOD is not',()=>{
+  const live=parseHlsMaster('#EXTM3U\n#EXTINF:5,\nchunk.ts\n','https://example.com/live.m3u8');
+  assert.equal(live[0].unsupported,true);assert.match(live[0].reason,/Live/i);
+  const encrypted=parseHlsMaster('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:5,\nchunk.ts\n#EXT-X-ENDLIST','https://example.com/enc.m3u8');
+  assert.equal(encrypted[0].unsupported,true);assert.match(encrypted[0].reason,/Encrypt/i);
+  const vod=parseHlsMaster('#EXTM3U\n#EXTINF:5,\nchunk.ts\n#EXT-X-ENDLIST','https://example.com/vod.m3u8');
+  assert.equal(vod[0].unsupported,false);assert.equal(vod[0].reason,'');
+});

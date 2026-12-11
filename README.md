@@ -10,7 +10,7 @@ without sharing session tokens or signed media links.
 ## Just want to use it?
 
 Download **ST Download Manager-Setup.exe** from the project's
-[Windows preview release](https://github.com/Swap Tech/ST Download Manager/releases/tag/v0.1.0-preview.4),
+[Windows installer (v0.1.7)](https://github.com/codewithriyad/ST-Download-Manager/releases/download/v0.1.7/ST%20Download%20Manager-Setup.exe),
 then see the [installation and usage guide](docs/INSTALL.md). It is a normal
 Windows installer with Start-menu and
 desktop shortcuts. No GitHub account, Node.js, or developer tools are needed for
@@ -69,8 +69,10 @@ installer testing, browser-store packaging, and accessibility.
 ## Privacy and licensing
 
 Media request credentials are held in memory, not stored in download history.
-History and browser-integration configuration are stored locally in
-`%USERPROFILE%\.ST Download Manager`. The bridge is authenticated and loopback-only.
+History and browser-integration configuration are stored locally in the
+operating system's app-data folder (Windows: `%APPDATA%\ST Download Manager`).
+Older installs stored them in `%USERPROFILE%\.ST Download Manager`; that data is
+migrated automatically on first launch. The bridge is authenticated and loopback-only.
 Do not publish this directory or browser profiles in issues.
 
 Original project code is [MIT licensed](LICENSE). Third-party components retain

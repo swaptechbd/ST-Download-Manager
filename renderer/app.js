@@ -25,6 +25,8 @@ function createContextMenu() {
 
 function showIDMContextMenu(x, y, d) {
   const menu = createContextMenu();
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Download actions');
   const status = statusOf(d);
   const items = [
     { label: "Open", disabled: status !== "completed", action: () => call("openFile", d.path || d.targetPath || (d.saveDirectory && d.filename ? (d.saveDirectory + "/" + d.filename) : "")) },
@@ -42,31 +44,51 @@ function showIDMContextMenu(x, y, d) {
     { label: "Properties", action: () => showDetails(d.id) }
   ];
 
-  menu.innerHTML = "";
+  menu.replaceChildren();
+  const focusable = [];
   items.forEach(item => {
     if (item.type === "separator") {
       const sep = document.createElement("div");
+      sep.setAttribute('role', 'separator');
       sep.style.cssText = "height:1px;background:#333;margin:4px 0;";
       menu.appendChild(sep);
       return;
     }
     const row = document.createElement("div");
+    row.setAttribute('role', 'menuitem');
+    row.tabIndex = item.disabled ? -1 : 0;
+    row.setAttribute('aria-disabled', String(Boolean(item.disabled)));
     row.textContent = item.label;
     row.style.cssText = "padding:6px 14px;cursor:pointer;display:flex;align-items:center;";
     if (item.disabled) {
       row.style.opacity = "0.4";
       row.style.cursor = "default";
     } else {
-      row.addEventListener("mouseenter", () => { row.style.background = "#0078d4"; });
+      focusable.push(row);
+      row.addEventListener("mouseenter", () => { row.style.background = "#0078d4"; row.focus(); });
       row.addEventListener("mouseleave", () => { row.style.background = "transparent"; });
       row.addEventListener("click", () => { menu.style.display = "none"; item.action(); });
+      row.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); menu.style.display = "none"; item.action(); }
+      });
     }
     menu.appendChild(row);
   });
+  // Arrow keys move between items; Escape closes the menu.
+  menu.onkeydown = event => {
+    if (event.key === "Escape") { menu.style.display = "none"; return; }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    if (!focusable.length) return;
+    const idx = focusable.indexOf(document.activeElement);
+    const next = event.key === "ArrowDown" ? (idx + 1) % focusable.length : (idx <= 0 ? focusable.length - 1 : idx - 1);
+    focusable[next].focus();
+  };
 
   menu.style.left = `${Math.min(x, window.innerWidth - 190)}px`;
   menu.style.top = `${Math.min(y, window.innerHeight - 260)}px`;
   menu.style.display = "block";
+  focusable[0]?.focus();
 }
 
 
@@ -93,38 +115,8 @@ function expandWildcards(text) {
 }
 
 
-// --- GitHub In-App Update Checker ---
-window.checkForUpdates = async function(manual = true) {
-  const REPO = 'thisisriyad688007/ST-Download-Manager';
-  const CURRENT_VERSION = 'v0.1.5';
-  try {
-    if (manual) alert('Checking for updates from GitHub...');
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-      headers: { 'Accept': 'application/vnd.github.v3+json' }
-    });
-    if (!res.ok) throw new Error('Could not fetch releases');
-    const data = await res.json();
-    const latestTag = data.tag_name || data.name;
-
-    if (latestTag && latestTag !== CURRENT_VERSION) {
-      const asset = (data.assets && data.assets.length > 0) ? data.assets[0].browser_download_url : data.html_url;
-      const confirmUpdate = confirm(`A new update is available: ${latestTag} (Current: ${CURRENT_VERSION})\n\nWould you like to open the download page?`);
-      if (confirmUpdate) {
-        window.open(asset, '_blank');
-      }
-    } else {
-      if (manual) alert(`You are using the latest version (${CURRENT_VERSION}).`);
-    }
-  } catch (err) {
-    if (manual) alert('Failed to check for updates. Please check your internet connection.');
-  }
-};
-
-document.addEventListener('DOMContentLoaded', () => {
-  document.querySelectorAll('[data-action="check-updates"]').forEach(el => {
-    el.addEventListener('click', () => window.checkForUpdates(true));
-  });
-});
+// Updates go through the main process (downloader:checkForUpdates) only,
+// so the renderer never hardcodes a repo or a version (H6/H7).
 
 
 // --- Storage & Media Grabber Enhancements ---
@@ -139,8 +131,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const cleanBase = baseDir.replace(/\\[^\\]+$/, '').replace(/\/[^\/]+$/, '');
     const map = {
       'Video': 'Video',
-      'Audio': 'Music',
-      'Music': 'Music',
+      'Audio': 'Audio',
       'Archives': 'Compressed',
       'Documents': 'Documents',
       'Programs': 'Programs'
@@ -158,14 +149,28 @@ document.addEventListener('DOMContentLoaded', () => {
     return /facebook\.com|fb\.watch|instagram\.com|tiktok\.com/i.test(url);
   };
 
-  // ডুপ্লিকেট চেকার
+  // ডুপ্লিকেট চেকার (M8): the live download list, by URL first, then filename.
   window.checkDuplicateDownload = function(url, filename) {
-    const rows = document.querySelectorAll('#download-list tr');
-    for (let r of rows) {
-      const text = r.textContent || '';
-      if (filename && text.includes(filename)) return true;
-    }
+    const norm = String(url || '').trim();
+    if (!norm) return false;
+    if ((state?.downloads || []).some(d => d.url === norm)) return true;
+    if (filename) return (state?.downloads || []).some(d => d.filename === filename);
     return false;
+  };
+
+  // M10: file-name validation — illegal chars, reserved names, trailing
+  // dot/space, length, and the Windows MAX_PATH limit for the full save path.
+  window.validateFilename = function(name, directory) {
+    if (!name) return null;
+    if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) return 'The file name cannot contain < > : " / \\ | ? * or control characters.';
+    if (/[. ]$/.test(name)) return 'The file name cannot end with a dot or a space.';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) return `"${name}" is a reserved Windows file name.`;
+    if (name.length > 180) return 'The file name is too long (maximum 180 characters).';
+    if (directory) {
+      const full = String(directory).replace(/[\\/]+$/, '') + '/' + name;
+      if (full.length > 260) return 'The full save path would exceed the Windows 260-character limit. Choose a shorter name or folder.';
+    }
+    return null;
   };
 
   window.addEventListener('DOMContentLoaded', () => {
@@ -243,14 +248,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // সেটিংস ডায়ালগ ওপেন হলে ভ্যালু লোড করা
   window.loadExtendedSettings = function() {
+    // H8: only settings that are actually wired survive here. Auto-shutdown,
+    // auto-cleanup and verify-integrity had no engine path, so their controls
+    // were removed from Options instead of pretending to work.
     const map = {
-      'setting-auto-shutdown': 'st-opt-shutdown',
       'setting-prevent-sleep': 'st-opt-sleep',
       'setting-notify-sound': 'st-opt-sound',
-      'setting-error-sound': 'st-opt-error-sound',
-      'setting-show-completed': 'st-opt-completed',
-      'setting-auto-cleanup': 'st-opt-cleanup',
-      'setting-verify-integrity': 'st-opt-integrity'
+      'setting-error-sound': 'st-opt-error-sound'
     };
     for (const [id, key] of Object.entries(map)) {
       const el = document.getElementById(id);
@@ -264,18 +268,22 @@ document.addEventListener('DOMContentLoaded', () => {
   // সেটিংস ডায়ালগ সেভ হলে ভ্যালু সংরক্ষণ করা
   window.saveExtendedSettings = function() {
     const ids = [
-      ['setting-auto-shutdown', 'st-opt-shutdown'],
       ['setting-prevent-sleep', 'st-opt-sleep'],
       ['setting-notify-sound', 'st-opt-sound'],
-      ['setting-error-sound', 'st-opt-error-sound'],
-      ['setting-show-completed', 'st-opt-completed'],
-      ['setting-auto-cleanup', 'st-opt-cleanup'],
-      ['setting-verify-integrity', 'st-opt-integrity']
+      ['setting-error-sound', 'st-opt-error-sound']
     ];
     ids.forEach(([id, key]) => {
       const el = document.getElementById(id);
       if (el) localStorage.setItem(key, el.checked ? 'true' : 'false');
     });
+    window.applyPreventSleep();
+  };
+
+  // H8: prevent-sleep is wired through preload -> IPC -> powerSaveBlocker.
+  window.applyPreventSleep = async function() {
+    if (!window.downloader || typeof window.downloader.powerManagement !== 'function') return;
+    const enabled = localStorage.getItem('st-opt-sleep') !== 'false';
+    try { await window.downloader.powerManagement({ preventSleep: enabled }); } catch (e) {}
   };
 
   window.addEventListener('DOMContentLoaded', () => {
@@ -302,7 +310,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.documentElement.setAttribute('data-theme', next);
     localStorage.setItem('st-theme', next);
     const btn = document.getElementById('st-theme-toggle');
-    if (btn) btn.innerHTML = next === 'dark' ? '🌙 Dark' : '☀️ Light';
+    if (btn) btn.textContent = next === 'dark' ? '🌙 Dark' : '☀️ Light';
   };
 
   function mountButton() {
@@ -310,7 +318,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const btn = document.createElement('button');
     btn.id = 'st-theme-toggle';
     btn.type = 'button';
-    btn.innerHTML = currentTheme === 'dark' ? '🌙 Dark' : '☀️ Light';
+    btn.textContent = currentTheme === 'dark' ? '🌙 Dark' : '☀️ Light';
     btn.onclick = window.toggleAppTheme;
     document.body.appendChild(btn);
   }
@@ -376,6 +384,24 @@ document.addEventListener('DOMContentLoaded', () => {
   document.body.appendChild(dlg);
 })();
 
+// H9: build <option> elements with textContent — never innerHTML from data.
+function setPlaylistOptions(select, options) {
+  select.replaceChildren();
+  for (const opt of options) {
+    const el = document.createElement('option');
+    el.value = opt.value;
+    el.textContent = opt.label;
+    if (opt.isAudio) el.dataset.isAudio = 'true';
+    select.append(el);
+  }
+}
+function defaultFormatOptions() {
+  return [
+    { value: 'bestvideo+bestaudio/best', label: 'Best Available Video' },
+    { value: 'bestaudio/best', label: 'Audio Only (MP3)', isAudio: true }
+  ];
+}
+
 window.promptPlaylistVideos = async function(playlistUrl) {
   const dlg = document.getElementById('st-playlist-dlg');
   const title = document.getElementById('st-pl-title');
@@ -389,33 +415,27 @@ window.promptPlaylistVideos = async function(playlistUrl) {
 
   title.textContent = 'Fetching playlist details...';
   countSpan.textContent = '';
-  list.innerHTML = '<div style="padding:10px;text-align:center;color:#666;font-size:12px;">Scanning playlist items...</div>';
+  list.replaceChildren();
+  { const scanning = document.createElement('div'); scanning.style.cssText = 'padding:10px;text-align:center;color:#666;font-size:12px;'; scanning.textContent = 'Scanning playlist items...'; list.append(scanning); }
   qStatus.textContent = 'Waiting for playlist...';
-  qSelect.innerHTML = '<option>Please wait...</option>';
+  setPlaylistOptions(qSelect, [{ value: '', label: 'Please wait...' }]);
   btnDl.disabled = true;
   dlg.showModal();
 
   async function loadFormatsForUrl(targetUrl) {
     qStatus.textContent = 'Inspecting video formats...';
-    qSelect.innerHTML = '<option>Loading video qualities...</option>';
+    setPlaylistOptions(qSelect, [{ value: '', label: 'Loading video qualities...' }]);
     try {
       const qRes = await call('fetchResolutions', targetUrl);
       if (qRes && qRes.ok && qRes.formats && qRes.formats.length > 0) {
-        qSelect.innerHTML = '';
-        qRes.formats.forEach(f => {
-          const opt = document.createElement('option');
-          opt.value = f.id;
-          opt.textContent = f.label;
-          opt.dataset.isAudio = f.isAudio ? 'true' : 'false';
-          qSelect.appendChild(opt);
-        });
+        setPlaylistOptions(qSelect, qRes.formats.map(f => ({ value: f.id, label: f.label, isAudio: f.isAudio })));
         qStatus.textContent = 'Formats loaded';
       } else {
-        qSelect.innerHTML = '<option value="bestvideo+bestaudio/best">Best Available Video</option><option value="bestaudio/best" data-is-audio="true">Audio Only (MP3)</option>';
+        setPlaylistOptions(qSelect, defaultFormatOptions());
         qStatus.textContent = 'Default formats';
       }
     } catch (e) {
-      qSelect.innerHTML = '<option value="bestvideo+bestaudio/best">Best Available Video</option><option value="bestaudio/best" data-is-audio="true">Audio Only (MP3)</option>';
+      setPlaylistOptions(qSelect, defaultFormatOptions());
       qStatus.textContent = 'Default formats';
     }
   }
@@ -428,14 +448,19 @@ window.promptPlaylistVideos = async function(playlistUrl) {
       if (res && res.ok && res.items && res.items.length > 0) {
         title.textContent = res.title || 'Playlist Items';
         countSpan.textContent = res.items.length + ' videos found';
-        list.innerHTML = '';
+        list.replaceChildren();
 
         res.items.forEach((item, idx) => {
           const row = document.createElement('label');
           row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 6px;border-bottom:1px solid #f0f0f0;cursor:pointer;font-size:12px;';
-          row.innerHTML = `<input type="checkbox" class="st-pl-chk" value="${item.url}" checked style="cursor:pointer;" />
-                           <span style="color:#555;font-weight:600;width:24px;">#${item.index}</span>
-                           <span style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${item.title}">${item.title}</span>`;
+          const chk = document.createElement('input');
+          chk.type = 'checkbox'; chk.className = 'st-pl-chk'; chk.value = item.url; chk.checked = true; chk.style.cssText = 'cursor:pointer;';
+          const num = document.createElement('span');
+          num.style.cssText = 'color:#555;font-weight:600;width:24px;'; num.textContent = `#${item.index}`;
+          const titleSpan = document.createElement('span');
+          titleSpan.style.cssText = 'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+          titleSpan.title = item.title; titleSpan.textContent = item.title;
+          row.append(chk, num, titleSpan);
           row.addEventListener('click', (ev) => {
             if (ev.target.tagName !== 'INPUT') {
               loadFormatsForUrl(item.url);
@@ -481,7 +506,7 @@ window.promptVideoQuality = async function(url) {
   const btnCancel = document.getElementById('st-q-cancel');
 
   title.textContent = 'Fetching video formats...';
-  select.innerHTML = '<option>Loading formats...</option>';
+  setPlaylistOptions(select, [{ value: '', label: 'Loading formats...' }]);
   btnDl.disabled = true;
   dlg.showModal();
 
@@ -492,14 +517,7 @@ window.promptVideoQuality = async function(url) {
       const res = await call('fetchResolutions', url);
       if (res && res.ok && res.formats && res.formats.length > 0) {
         title.textContent = res.title || 'Choose Quality';
-        select.innerHTML = '';
-        res.formats.forEach(f => {
-          const opt = document.createElement('option');
-          opt.value = f.id;
-          opt.textContent = f.label;
-          opt.dataset.isAudio = f.isAudio ? 'true' : 'false';
-          select.appendChild(opt);
-        });
+        setPlaylistOptions(select, res.formats.map(f => ({ value: f.id, label: f.label, isAudio: f.isAudio })));
         btnDl.disabled = false;
         btnDl.onclick = () => {
           const opt = select.selectedOptions[0];
@@ -534,42 +552,11 @@ window.promptVideoQuality = async function(url) {
   document.body.appendChild(dlg);
 })();
 
+// H8: askVideoQuality is wired to the same IPC quality picker the add form
+// uses (downloader:fetchResolutions). The old version called a
+// window.electronAPI that does not exist, so it always silently failed.
 window.askVideoQuality = function(videoUrl) {
-  const dlg = document.getElementById("st-quality-dlg");
-  const title = document.getElementById("st-q-title");
-  const sel = document.getElementById("st-q-select");
-  const btnOk = document.getElementById("st-q-download");
-  const btnCancel = document.getElementById("st-q-cancel");
-
-  title.textContent = "Loading qualities...";
-  sel.innerHTML = "<option>Please wait...</option>";
-  btnOk.disabled = true;
-  dlg.showModal();
-
-  return new Promise((resolve) => {
-    btnCancel.onclick = () => { dlg.close(); resolve(null); };
-    const apiCall = window.electronAPI?.invoke || window.ipcRenderer?.invoke;
-    if (!apiCall) { dlg.close(); resolve({ ok: true }); return; }
-
-    apiCall("fetch-video-resolutions", videoUrl)
-      .then(info => {
-        title.textContent = info.title || "Choose Quality";
-        sel.innerHTML = "";
-        (info.formats || []).reverse().forEach(f => {
-          const opt = document.createElement("option");
-          opt.value = f.format_id;
-          opt.textContent = f.label;
-          sel.appendChild(opt);
-        });
-        btnOk.disabled = false;
-        btnOk.onclick = () => {
-          const selected = sel.value;
-          dlg.close();
-          resolve({ ok: true, format: selected, isAudio: sel.selectedIndex === (sel.options.length - 1) });
-        };
-      })
-      .catch(() => { dlg.close(); resolve({ ok: true }); });
-  });
+  return window.promptVideoQuality(videoUrl);
 };
 
 'use strict';
@@ -579,6 +566,7 @@ const api = window.downloader;
 const progressMode = new URLSearchParams(location.search).get('progress');
 if(progressMode)document.body.classList.add('progress-window');
 let state = { downloads: [], settings: {}, integration: {} }, selectedId = null, detailId = null, filter = 'all', category = '', searchTerm = '', sort = 'createdAt', ascending = false, visibleDownloads = [], toastTimer, unsubscribe, unsubscribeCommands;
+let seenCompletedIds = new Set(), seenFailedIds = new Set(), firstSnapshotSeen = false;
 const selectedIds = new Set();
 const pending = new Set();
 let pendingReviewId = null;
@@ -709,9 +697,30 @@ function sizeLabel(d) { return numeric(d.total)?(d.estimated?'≈ ':'')+bytes(d.
 function duration(seconds) { return seconds < 60 ? `${Math.ceil(seconds)} sec` : seconds < 3600 ? `${Math.ceil(seconds / 60)} min` : `${Math.floor(seconds / 3600)} hr ${Math.floor(seconds % 3600 / 60)} min`; }
 function percentage(d) { return statusOf(d) === 'completed' ? 100 : numeric(d.total) ? Math.min(100,numeric(d.downloaded) / numeric(d.total) * 100) : d.streamProgress?.total ? d.streamProgress.completed/d.streamProgress.total*100 : null; }
 function messageOf(error) { return error?.message || String(error || 'The operation failed.'); }
-function notify(message,error = false) { clearTimeout(toastTimer); $('#toast-text').textContent = message; $('#toast').dataset.error = String(error); $('#toast').hidden = false; toastTimer = setTimeout(() => { $('#toast').hidden = true; },error ? 14000 : 7000); }
+let lastToastError = '';
+function notify(message,error = false) {
+  clearTimeout(toastTimer);
+  $('#toast-text').textContent = message;
+  $('#toast').dataset.error = String(error);
+  $('#toast').hidden = false;
+  const copyBtn = $('#copy-toast-error');
+  if (copyBtn) copyBtn.hidden = !error;
+  if (error) { lastToastError = message; /* L5: error toasts stay until dismissed. */ }
+  else toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 7000);
+}
 async function call(method,...args) { if (!api || typeof api[method] !== 'function') throw new Error('The download service is unavailable. Restart ST Download Manager.'); const result = await api[method](...args); if (result?.error && !result.downloads) throw new Error(typeof result.error === 'string' ? result.error : result.error.message || 'The request failed.'); return result; }
-function acceptSnapshot(snapshot) { if (!snapshot || !Array.isArray(snapshot.downloads)) return; state = {downloads:snapshot.downloads,settings:snapshot.settings || state.settings,integration:snapshot.integration || state.integration}; const valid=new Set(state.downloads.map(d=>d.id)); for(const id of selectedIds)if(!valid.has(id))selectedIds.delete(id); if (!valid.has(selectedId)) selectedId = selectedIds.values().next().value || null; $('#download-list').setAttribute('aria-busy','false'); $('#connection-label').textContent = 'Connected'; render(); if (progressMode) {
+function acceptSnapshot(snapshot) { if (!snapshot || !Array.isArray(snapshot.downloads)) return; state = {downloads:snapshot.downloads,settings:snapshot.settings || state.settings,integration:snapshot.integration || state.integration,version:snapshot.version || state.version};
+  // H6: the About/update dialogs show this single version source.
+  const aboutVersion = $('#about-version');
+  if (aboutVersion && state.version) aboutVersion.textContent = `v${state.version}`;
+  // H8: chimes are wired to real completion/failure transitions, not settings alone.
+  const completedNow = new Set(state.downloads.filter(d => statusOf(d) === 'completed').map(d => d.id));
+  const failedNow = new Set(state.downloads.filter(d => statusOf(d) === 'failed').map(d => d.id));
+  if (firstSnapshotSeen) {
+    for (const id of completedNow) if (!seenCompletedIds.has(id)) window.playSuccessChime?.();
+    for (const id of failedNow) if (!seenFailedIds.has(id)) window.playErrorAlert?.();
+  }
+  seenCompletedIds = completedNow; seenFailedIds = failedNow; firstSnapshotSeen = true; const valid=new Set(state.downloads.map(d=>d.id)); for(const id of selectedIds)if(!valid.has(id))selectedIds.delete(id); if (!valid.has(selectedId)) selectedId = selectedIds.values().next().value || null; $('#download-list').setAttribute('aria-busy','false'); $('#connection-label').textContent = 'Connected'; render(); if (progressMode) {
     const d = state.downloads.find(item => item.id === progressMode);
     if (d) {
       if (d.needsReview && !dismissedReviews.has(d.id)) {
@@ -739,14 +748,27 @@ function rowFor(d) { const status = statusOf(d), percent = percentage(d); const 
 function updateControls() { const d = selected(), busy = d && pending.has(d.id); $('#resume-selected').disabled = (!canResume(d) && !d?.needsReview) || busy; $('#stop-selected').disabled = !canPause(d) || busy; $('#remove-selected').disabled = !d || busy; $('#open-selected').disabled = !d || statusOf(d) !== 'completed'; $('#reveal-selected').disabled = !d; $('#details-selected').disabled = !d; $('#pause-all').disabled = !state.downloads.some(canPause); $('#stop-queue').disabled = $('#pause-all').disabled; $('#resume-all').disabled = !state.downloads.some(canResume); $('#remove-completed').disabled = !state.downloads.some(d => statusOf(d) === 'completed'); $('#scheduler-start').disabled = $('#resume-all').disabled; $('#scheduler-stop').disabled = $('#pause-all').disabled; }
 function render() { visibleDownloads = state.downloads.filter(matches).sort((a,b) => { const result = sort === 'total' ? numeric(a.total) - numeric(b.total) : sort === 'createdAt' ? new Date(a.createdAt || 0) - new Date(b.createdAt || 0) : String(a[sort] || '').localeCompare(String(b[sort] || '')); return ascending ? result : -result; }); $('#download-list').replaceChildren(...visibleDownloads.map(rowFor)); $('#empty-state').hidden = visibleDownloads.length > 0; $('#empty-message').textContent = searchTerm ? 'No downloads match your search.' : 'No downloads to display.'; const complete = state.downloads.filter(d => statusOf(d) === 'completed').length; $('#list-count').textContent = `${visibleDownloads.length} ${visibleDownloads.length === 1 ? 'download' : 'downloads'}${state.downloads.length !== visibleDownloads.length ? ` of ${state.downloads.length}` : ''} (${complete} completed)`; $('#status-summary').textContent = `${bytes(state.downloads.reduce((sum,d) => sum + numeric(d.speed),0))}/sec`; updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } if ($('#scheduler-dialog').open) renderScheduler(); }
 async function performAction(d,action) { if (!d || pending.has(d.id)) return; if (action === 'remove' && !window.confirm(`Delete “${d.filename || 'this download'}” from the download list?\n\nThe downloaded file will remain on your PC.`)) return; pending.add(d.id); updateControls(); try { await call('action',{id:d.id,action}); await refresh(); } catch (error) { notify(messageOf(error),true); } finally { pending.delete(d.id); updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } } }
-async function bulkAction(action) { const downloads = state.downloads.filter(action === 'pause' ? canPause : canResume); const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:action === 'resume' && ['failed','cancelled'].includes(statusOf(d)) ? 'retry' : action}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(`${failures.length} operation(s) failed: ${messageOf(failures[0].reason)}`,true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
+async function bulkAction(action) { const downloads = state.downloads.filter(action === 'pause' ? canPause : d => canResume(d) && statusOf(d) !== 'scheduled'); const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:action === 'resume' && ['failed','cancelled'].includes(statusOf(d)) ? 'retry' : action}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(`${failures.length} operation(s) failed: ${messageOf(failures[0].reason)}`,true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
+// L1: "Stop all" is not "pause + cancel": active downloads pause (resumable),
+// downloads that have not started yet (queued/scheduled) are cancelled.
+async function bulkStopAll() {
+  const active = state.downloads.filter(canPause);
+  const waiting = state.downloads.filter(d => ['queued', 'scheduled'].includes(statusOf(d)));
+  const results = await Promise.allSettled([
+    ...active.map(d => call('action', { id: d.id, action: 'pause' })),
+    ...waiting.map(d => call('action', { id: d.id, action: 'cancel' }))
+  ]);
+  const failures = results.filter(r => r.status === 'rejected');
+  if (failures.length) notify(`${failures.length} operation(s) failed: ${messageOf(failures[0].reason)}`, true);
+  try { await refresh(); } catch (error) { notify(messageOf(error), true); }
+}
 async function removeCompleted() { const downloads = state.downloads.filter(d => statusOf(d) === 'completed'); if (!downloads.length || !window.confirm(`Delete ${downloads.length} completed download(s) from the list?\n\nThe downloaded files will remain on your PC.`)) return; const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:'remove'}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(messageOf(failures[0].reason),true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
 function showDialog(id) { const dialog = $(id); if (!dialog.open) dialog.showModal(); }
 function openAdd(text = '',scheduled = '') { pendingReviewId = null; $('#add-error').hidden = true; $('#download-urls').value = text; $('#download-urls').readOnly = false; $('#download-filename').value = ''; $('#download-description').value = ''; $('#download-category').value = ''; rememberInput.checked = false; rememberInput.disabled = true; $('#download-schedule').value = scheduled; $('#add-directory').value = state.settings.defaultDirectory || ''; showDialog('#add-dialog'); $('#download-urls').focus(); }
 $('#add-dialog').addEventListener('close', () => {
-    if (reviewId) {
-      dismissedReviews.add(reviewId);
-      reviewId = null;
+    if (pendingReviewId) {
+      dismissedReviews.add(pendingReviewId);
+      pendingReviewId = null;
     }
   });
 function openReview(id) { if(!progressMode){call('openProgress',{id}).catch(e=>notify(messageOf(e),true));return;} document.body.classList.add('review-window'); document.title='Download File Info'; const d = state.downloads.find(item => item.id === id && item.needsReview); if (!d || (typeof dismissedReviews !== 'undefined' && dismissedReviews.has(id))) return; openAdd(d.url || ''); pendingReviewId = id; $('#download-urls').readOnly = true; $('#download-filename').value = d.filename || ''; $('#download-description').value = d.description || ''; $('#download-category').value = d.category || ''; rememberInput.disabled = !$('#download-category').value; $('#add-directory').value = d.directory || state.settings.defaultDirectory || ''; }
@@ -782,8 +804,9 @@ function setView(nextFilter,nextCategory = '') { filter = nextFilter; category =
 function openSettings() { const settings = state.settings; $('#default-directory').value = settings.defaultDirectory || ''; $('#max-concurrent').value = settings.maxConcurrent || 3; $('#connections').value = settings.connections || 8; $('#speed-limit').value = settings.speedLimitKbps || 0; $('#settings-error').hidden = true; showDialog('#settings-dialog'); }
 function renderScheduler() { const downloads = state.downloads.filter(d => statusOf(d) === 'scheduled').sort((a,b) => new Date(a.scheduledAt) - new Date(b.scheduledAt)); const list = $('#scheduled-list'); list.replaceChildren(); if (!downloads.length) list.append(element('p','field-help','No scheduled downloads.')); for (const d of downloads) { const row = element('div','scheduled-item'); const name = element('span','',d.filename); name.title = d.filename; row.append(name,element('time','',date(d.scheduledAt))); list.append(row); } }
 function openScheduler() { renderScheduler(); showDialog('#scheduler-dialog'); }
-async function openIntegration() { try { const info = await call('integration') || state.integration; $('#extension-path').value = info.extensionPath || ''; automaticConnection.textContent = info.connectionError ? `Browser setup needs attention: ${info.connectionError}` : info.connectedBrowsers?.length ? `${info.connectedBrowsers.map(b=>b.browser).join(', ')} connected automatically. Click Download this video in your browser to choose a file.` : 'Ready to connect automatically when the browser extension is installed.'; $('#integration-port').value = info.port ? 'Ready' : 'Unavailable'; showDialog('#integration-dialog'); } catch (error) { notify(messageOf(error),true); } }
-const commands = {add:() => openAdd(),paste:async () => { try { openAdd(await call('clipboard')); } catch (error) { notify(messageOf(error),true); } },find:() => $('#search').focus(),settings:openSettings,integration:openIntegration,scheduler:openScheduler,pauseAll:() => bulkAction('pause'),resumeAll:() => bulkAction('resume'),removeCompleted};
+async function openIntegration() { try { const info = await call('integration') || state.integration; $('#extension-path').value = info.extensionPath || ''; automaticConnection.textContent = info.connectionError ? `Browser setup needs attention: ${info.connectionError}` : info.connectedBrowsers?.length ? `${info.connectedBrowsers.map(b=>b.browser).join(', ')} connected automatically. Click Download this video in your browser to choose a file.` : 'Ready to connect automatically when the browser extension is installed.'; $('#integration-port').value = info.port ? 'Ready' : 'Unavailable'; showDialog('#integration-dialog'); try { await call('integrationActive', { open: true }); } catch (e) {} } catch (error) { notify(messageOf(error),true); } }
+$('#integration-dialog').addEventListener('close', () => { call('integrationActive', { open: false }).catch(() => {}); });
+const commands = {add:() => openAdd(),paste:async () => { try { openAdd(await call('clipboard')); } catch (error) { notify(messageOf(error),true); } },find:() => $('#search').focus(),settings:openSettings,integration:openIntegration,scheduler:openScheduler,pauseAll:() => bulkAction('pause'),stopAll:() => bulkStopAll(),resumeAll:() => bulkAction('resume'),removeCompleted};
 commands.find = () => { $('.list-search').classList.add('visible'); $('#search').focus(); };
 commands.details = () => { if (selectedId) showDetails(selectedId); };
 commands.remove = () => performAction(selected(),'remove');
@@ -800,10 +823,12 @@ $('#completion-form').addEventListener('submit',async event => { event.preventDe
 $('#scheduler-start').addEventListener('click',commands.resumeAll); $('#scheduler-stop').addEventListener('click',commands.pauseAll); $('#schedule-new').addEventListener('click',() => { $('#scheduler-dialog').close(); const future = new Date(Date.now() + 3600000); openAdd('',new Date(future.getTime() - future.getTimezoneOffset() * 60000).toISOString().slice(0,16)); });
 $('#grabber-button').addEventListener('click',() => notify('Website grabber projects are not available in this build. Use Add URL to add direct download links.'));
 $$('[data-filter]').forEach(button => button.addEventListener('click',() => setView(button.dataset.filter))); $$('[data-category]').forEach(button => button.addEventListener('click',() => setView('all',button.dataset.category))); $$('[data-sort]').forEach(button => button.addEventListener('click',() => { const next = button.dataset.sort; ascending = sort === next ? !ascending : true; sort = next; render(); })); $('#search').addEventListener('input',event => { searchTerm = event.target.value.trim().toLowerCase(); render(); });
-const categoryExpander=$('.tree-expander[aria-controls]');
-function setCategoryTreeExpanded(expanded){const children=$(`#${categoryExpander.getAttribute('aria-controls')}`);children.hidden=!expanded;categoryExpander.textContent=expanded?'⊟':'⊞';categoryExpander.setAttribute('aria-expanded',String(expanded));categoryExpander.setAttribute('aria-label',`${expanded?'Collapse':'Expand'} All Downloads categories`);}
-categoryExpander.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();setCategoryTreeExpanded(categoryExpander.getAttribute('aria-expanded')!=='true');});
-categoryExpander.addEventListener('keydown',event=>{if(!['Enter',' '].includes(event.key))return;event.preventDefault();event.stopPropagation();setCategoryTreeExpanded(categoryExpander.getAttribute('aria-expanded')!=='true');});
+const categoryTreeButton=document.querySelector('.tree-item[data-filter="all"]');
+const categoryExpander=categoryTreeButton.querySelector('.tree-expander');
+function setCategoryTreeExpanded(expanded){const children=$('#all-download-categories');children.hidden=!expanded;categoryExpander.textContent=expanded?'⊟':'⊞';categoryTreeButton.setAttribute('aria-expanded',String(expanded));categoryTreeButton.setAttribute('aria-label',`${expanded?'Collapse':'Expand'} All Downloads categories`);}
+categoryExpander.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();setCategoryTreeExpanded(categoryTreeButton.getAttribute('aria-expanded')!=='true');});
+// Arrow keys on the All Downloads row expand/collapse its categories (treeview pattern).
+categoryTreeButton.addEventListener('keydown',event=>{if(event.key==='ArrowRight'||event.key==='ArrowLeft'){event.preventDefault();setCategoryTreeExpanded(event.key==='ArrowRight');}});
 const tableScroll=$('#table-scroll'),selectionRectangle=$('#selection-rectangle');
 const tablePoint=event=>{const bounds=tableScroll.getBoundingClientRect();return{x:event.clientX-bounds.left+tableScroll.scrollLeft,y:event.clientY-bounds.top+tableScroll.scrollTop};};
 tableScroll.addEventListener('pointerdown',event=>{
@@ -827,7 +852,17 @@ tableScroll.addEventListener('pointermove',event=>{
 function finishMarquee(event){if(!selectionDrag||selectionDrag.pointerId!==event.pointerId)return;const moved=selectionDrag.moved,row=selectionDrag.row;try{tableScroll.releasePointerCapture(event.pointerId);}catch{}selectionDrag=null;selectionRectangle.hidden=true;if(moved){suppressRowClick=true;setTimeout(()=>{suppressRowClick=false;},0);}else if(!row)selectDownload(null);}
 tableScroll.addEventListener('pointerup',finishMarquee);tableScroll.addEventListener('pointercancel',finishMarquee);
 $('#table-scroll').addEventListener('keydown',event => { if (!visibleDownloads.length) return; const index = visibleDownloads.findIndex(d => d.id === selectedId); if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) { event.preventDefault(); const next = event.key === 'Home' ? 0 : event.key === 'End' ? visibleDownloads.length - 1 : Math.max(0,Math.min(visibleDownloads.length - 1,index + (event.key === 'ArrowDown' ? 1 : -1))); selectDownload(visibleDownloads[next].id); $$('.download-row').find(row => row.dataset.id === selectedId)?.scrollIntoView({block:'nearest'}); } if (event.key === 'Enter' && selectedId) showDetails(selectedId); if (event.key === 'Delete') performAction(selected(),'remove'); });
-$('#dismiss-toast').addEventListener('click',() => { $('#toast').hidden = true; }); $$('[data-close]').forEach(button => button.addEventListener('click',() => { const dialog = button.closest('dialog'); dialog.close(); if (dialog.id === 'add-dialog') dismissReview(); })); $('#add-dialog').addEventListener('cancel',() => dismissReview()); document.addEventListener('keydown',event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') { event.preventDefault(); if (!$$('dialog[open]').length) openAdd(); } if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && !$$('dialog[open]').length) { event.preventDefault(); $('#search').focus(); } });
+$('#dismiss-toast').addEventListener('click',() => { $('#toast').hidden = true; });
+$('#copy-toast-error')?.addEventListener('click', async () => {
+  const btn = $('#copy-toast-error');
+  try { await navigator.clipboard.writeText(lastToastError); btn.textContent = 'Copied'; }
+  catch {
+    const ta = document.createElement('textarea'); ta.value = lastToastError; document.body.append(ta); ta.select();
+    try { document.execCommand('copy'); btn.textContent = 'Copied'; } catch { btn.textContent = 'Copy failed'; }
+    ta.remove();
+  }
+  setTimeout(() => { btn.textContent = 'Copy error'; }, 1500);
+}); $$('[data-close]').forEach(button => button.addEventListener('click',() => { const dialog = button.closest('dialog'); dialog.close(); if (dialog.id === 'add-dialog') dismissReview(); })); $('#add-dialog').addEventListener('cancel',() => dismissReview()); document.addEventListener('keydown',event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') { event.preventDefault(); if (!$$('dialog[open]').length) openAdd(); } if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && !$$('dialog[open]').length) { event.preventDefault(); $('#search').focus(); } });
 $('#paste-button').addEventListener('click',async () => { try { $('#download-urls').value = await call('clipboard'); $('#download-urls').focus(); } catch (error) { $('#add-error').textContent = messageOf(error); $('#add-error').hidden = false; } }); $('#add-browse').addEventListener('click',async () => { try { const path = await call('chooseDirectory'); if (typeof path === 'string' && path) $('#add-directory').value = path; } catch (error) { $('#add-error').textContent = messageOf(error); $('#add-error').hidden = false; } });
 $('#download-category').addEventListener('change',event => { const folder = state.settings.categoryDirectories?.[event.target.value]; if (folder) $('#add-directory').value = folder; rememberInput.disabled = !event.target.value; if (rememberInput.disabled) rememberInput.checked = false; });
 $('#add-form').addEventListener('submit',async event => {
@@ -839,13 +874,13 @@ $('#add-form').addEventListener('submit',async event => {
       if (!plRes || !plRes.urls || plRes.urls.length === 0) return;
       $('#download-urls').value = plRes.urls.join(String.fromCharCode(10));
       if ($('#download-category')) {
-        $('#download-category').value = plRes.isAudio ? 'Music' : 'Video';
+        $('#download-category').value = plRes.isAudio ? 'Audio' : 'Video';
       }
     } else if (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be')) {
       const q = await window.promptVideoQuality(rawUrl);
       if (!q) return;
       if ($('#download-category')) {
-        $('#download-category').value = q.isAudio ? 'Music' : 'Video';
+        $('#download-category').value = q.isAudio ? 'Audio' : 'Video';
       }
     } else if ($('#download-category')) {
       const pureUrl = rawUrl.split('?')[0].split('#')[0];
@@ -854,18 +889,26 @@ $('#add-form').addEventListener('submit',async event => {
       else if (['pdf', 'docx', 'doc', 'xlsx', 'pptx', 'txt'].includes(ext)) $('#download-category').value = 'Documents';
       else if (['exe', 'msi', 'apk', 'dmg', 'deb'].includes(ext)) $('#download-category').value = 'Programs';
       else if (['mp4', 'mkv', 'webm', 'flv', 'avi'].includes(ext)) $('#download-category').value = 'Video';
-      else if (['mp3', 'm4a', 'aac', 'flac', 'wav'].includes(ext)) $('#download-category').value = 'Music';
+      else if (['mp3', 'm4a', 'aac', 'flac', 'wav'].includes(ext)) $('#download-category').value = 'Audio';
     }
-    const urls = $('#download-urls').value.split(/\r?\n/).map(url => url.trim()).filter(Boolean);
+    const urls = expandWildcards($('#download-urls').value).map(url => url.trim()).filter(Boolean); // M8: [1-10] ranges expand here.
   const filename = $('#download-filename').value.trim(), scheduled = $('#download-schedule').value;
   try {
     if (!urls.length) throw new Error('Enter at least one download address.');
     for (const url of urls) { let parsed; try { parsed = new URL(url); } catch { throw new Error(`Invalid address: ${url}`); } if (!['http:','https:'].includes(parsed.protocol)) throw new Error('Download addresses must begin with http:// or https://.'); }
     if (filename && urls.length !== 1) throw new Error('A custom file name can only be used for a single address.');
+    for (const url of urls) {
+      if (window.checkDuplicateDownload(url, urls.length === 1 ? filename : '')) {
+        if (!window.confirm(`This download is already in your list:\n${url}\n\nAdd it again anyway?`)) return;
+        break;
+      }
+    }
     const scheduledAt = scheduled ? new Date(scheduled).toISOString() : undefined;
     if (scheduledAt && new Date(scheduledAt).getTime() <= Date.now()) throw new Error('Choose a future start time or leave Start at empty.');
     $('#add-submit').disabled = true; $('#add-later').disabled = true;
     const directory = $('#add-directory').value, selectedCategory = $('#download-category').value, description = $('#download-description').value.trim();
+    const filenameError = window.validateFilename(filename, directory);
+    if (filenameError) throw new Error(filenameError);
     if (rememberInput.checked && selectedCategory && directory) await call('settings',{categoryDirectories:{...state.settings.categoryDirectories,[selectedCategory]:directory}});
     const data = {...(filename ? {filename} : {}),...(scheduledAt ? {scheduledAt} : {}),...(directory ? {directory} : {}),...(selectedCategory ? {category:selectedCategory} : {}),description,queueOnly:event.submitter?.dataset.queueOnly === 'true'};
     const ids = pendingReviewId ? await call('review',{id:pendingReviewId,...data}) : await call('add',{urls,...data});
@@ -888,52 +931,69 @@ $('#add-form').addEventListener('submit',async event => {
   finally { $('#add-submit').disabled = false; $('#add-later').disabled = false; }
 });
 $('#choose-directory').addEventListener('click',async () => { try { const path = await call('chooseDirectory'); if (typeof path === 'string' && path) $('#default-directory').value = path; } catch (error) { $('#settings-error').textContent = messageOf(error); $('#settings-error').hidden = false; } }); $('#settings-form').addEventListener('submit',async event => { event.preventDefault(); const button = $('button[type=submit]',event.target); $('#settings-error').hidden = true; button.disabled = true; try { await call('settings',{defaultDirectory:$('#default-directory').value.trim(),maxConcurrent:Number($('#max-concurrent').value),connections:Number($('#connections').value),speedLimitKbps:Number($('#speed-limit').value)}); await refresh(); $('#settings-dialog').close(); } catch (error) { $('#settings-error').textContent = messageOf(error); $('#settings-error').hidden = false; } finally { button.disabled = false; } });
-async function start() { try { await refresh(); if (typeof api.subscribe === 'function') unsubscribe = api.subscribe(snapshot => { if (snapshot?.downloads) acceptSnapshot(snapshot); else refresh().catch(error => notify(messageOf(error),true)); }); if (typeof api.onCommand === 'function') unsubscribeCommands = api.onCommand(async payload => { const command = typeof payload === 'string' ? payload : payload?.command; if (command === 'dismissBrowserIntegration') { if ($('#integration-dialog').open) $('#integration-dialog').close(); return; } if (command === 'checkUpdates') {
+async function start() { try { await refresh(); window.applyPreventSleep?.(); if (typeof api.subscribe === 'function') unsubscribe = api.subscribe(snapshot => { if (snapshot?.downloads) acceptSnapshot(snapshot); else refresh().catch(error => notify(messageOf(error),true)); }); if (typeof api.onCommand === 'function') unsubscribeCommands = api.onCommand(async payload => { const command = typeof payload === 'string' ? payload : payload?.command; if (command === 'dismissBrowserIntegration') { if ($('#integration-dialog').open) $('#integration-dialog').close(); return; }       if (command === 'checkUpdates') {
         const title = $('#update-status-title');
         const desc = $('#update-status-desc');
         const footer = $('#update-dialog .dialog-footer');
+        const okButton = () => {
+          const btn = element('button', 'button primary', 'OK');
+          btn.type = 'button'; btn.style.minWidth = '90px';
+          btn.addEventListener('click', () => $('#update-dialog').close());
+          return btn;
+        };
         title.textContent = 'Checking for updates…';
         desc.textContent = 'Connecting to GitHub releases server…';
-        footer.innerHTML = '<button type="button" class="button primary" data-close style="min-width: 90px;">OK</button>';
+        footer.replaceChildren(okButton());
         showDialog('#update-dialog');
-
         try {
           const res = await call('checkForUpdates');
-
-          if (res && res.hasUpdate) {
-            title.textContent = 'New update available: ' + res.latest;
-            desc.innerHTML = `Current version: <strong>${res.current}</strong> &rarr; Latest: <strong style="color:#16a34a">${res.latest}</strong><br><span id="up-progress-txt" style="font-size:11.5px;color:#64748b;display:block;margin-top:6px;">A new installer is available. Click below to install.</span>`;
-
-            footer.innerHTML = `
-              <button type="button" class="button" data-close>Later</button>
-              <button type="button" class="button primary" id="btn-install-now" style="background:#16a34a;border-color:#15803d;font-weight:600;">Update Now</button>
-            `;
-
-            document.getElementById('btn-install-now')?.addEventListener('click', async () => {
-              const btn = document.getElementById('btn-install-now');
-              const progressTxt = document.getElementById('up-progress-txt');
-              btn.disabled = true;
-              btn.textContent = 'Downloading...';
-              progressTxt.innerHTML = '<span style="color:#0284c7;font-weight:600;">Downloading update installer... The application will restart automatically.</span>';
-
+          if (res && res.status === 'error') {
+            // H7: a failed check is never reported as "up to date".
+            title.textContent = 'Could not check for updates';
+            desc.textContent = res.error || 'The update check failed. Please check your internet connection and try again.';
+          } else if (res && res.status === 'unavailable') {
+            title.textContent = 'Updates are unavailable';
+            desc.textContent = res.error || 'Update checks run in installed builds.';
+          } else if (res && res.hasUpdate) {
+            title.textContent = `New update available: ${res.latest}`;
+            desc.replaceChildren();
+            desc.append(document.createTextNode('Current version: '), element('strong', '', res.current || ''), document.createTextNode(' \u2192 Latest: '), element('strong', '', res.latest || ''));
+            const progressTxt = document.createElement('span');
+            progressTxt.id = 'up-progress-txt';
+            progressTxt.style.cssText = 'font-size:11.5px;color:#64748b;display:block;margin-top:6px;';
+            progressTxt.textContent = 'A new installer is available. Click below to install.';
+            desc.append(document.createElement('br'), progressTxt);
+            footer.replaceChildren();
+            const laterBtn = element('button', 'button', 'Later');
+            laterBtn.type = 'button';
+            laterBtn.addEventListener('click', () => $('#update-dialog').close());
+            const installBtn = element('button', 'button primary', 'Update Now');
+            installBtn.type = 'button'; installBtn.id = 'btn-install-now';
+            installBtn.style.background = '#16a34a'; installBtn.style.borderColor = '#15803d'; installBtn.style.fontWeight = '600';
+            installBtn.addEventListener('click', async () => {
+              installBtn.disabled = true;
+              installBtn.textContent = 'Downloading...';
+              progressTxt.textContent = 'Downloading update installer... The application will restart automatically.';
               try {
                 await call('installUpdateNow', { downloadUrl: res.downloadUrl, fileName: res.fileName });
               } catch (err) {
-                progressTxt.textContent = 'Auto-install failed. Opening download page...';
-                call('openFile', res.downloadUrl);
+                progressTxt.textContent = `Auto-install failed: ${messageOf(err)}`;
+                installBtn.disabled = false;
+                installBtn.textContent = 'Try again';
               }
             });
+            footer.append(laterBtn, installBtn);
           } else {
             title.textContent = 'ST Download Manager is up to date!';
-            desc.textContent = `You are running the latest version (${res?.current || 'v0.1.4'}).`;
+            desc.textContent = `You are running the latest version (${res?.current || (state.version ? `v${state.version}` : '')}).`;
           }
         } catch (err) {
-          title.textContent = 'ST Download Manager is up to date!';
-          desc.textContent = 'You are running the latest version.';
+          title.textContent = 'Could not check for updates';
+          desc.textContent = messageOf(err);
         }
         return;
       }
-      if (command === 'about') { showDialog('#about-dialog'); return; }
+if (command === 'about') { showDialog('#about-dialog'); return; }
       if (command === 'openAddUrl') {
         openAdd(payload.url || "");
         return;
@@ -979,7 +1039,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const hashStatus = document.getElementById("hash-match-status");
 
     btnCalc?.addEventListener("click", async () => {
-      const activeDownload = currentDetailsDownload;
+      const activeDownload = detailDownload();
       const targetPath = activeDownload?.path || activeDownload?.targetPath;
       if (!targetPath) {
         hashResult.value = "Error: File path unavailable or incomplete download.";

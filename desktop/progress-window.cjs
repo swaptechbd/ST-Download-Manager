@@ -1,4 +1,6 @@
-function showProgress(window) {
+// L3: only take focus when the caller explicitly asks (a newly opened
+// progress window). Repeated updates must never steal focus.
+function showProgress(window, { focus = true } = {}) {
   if(window.isDestroyed())return;
   if(window.isMinimized())window.restore();
   window.show();
@@ -7,7 +9,7 @@ function showProgress(window) {
   // permanently above every application.
   window.setAlwaysOnTop?.(true);
   window.moveTop?.();
-  window.focus();
+  if (focus) window.focus();
   window.setAlwaysOnTop?.(false);
 }
 function closeCancelledProgress(window,download){

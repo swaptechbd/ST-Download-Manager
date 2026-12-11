@@ -1,25 +1,92 @@
 /* Downloads require extension UI messages; page player metadata is bounded and sanitized. */
 if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js');
 const api = globalThis.browser || chrome;
-const HOST = 'com.awesome.downloader';
+// H14: every native message carries the extension version so the desktop can
+// reject a mismatched pairing instead of silently mishandling new fields.
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.7';
+// M22: one friendly desktop-missing message everywhere (popup, context menu,
+// in-page menu) instead of the raw "native messaging host not found" error.
+const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
+function friendlyError(message) { return /native messaging host not found/i.test(message || '') ? DESKTOP_NOT_FOUND : message; }
+const HOST = 'com.swaptech.stdownloadmanager';
 const CACHE_KEY = 'mediaByTab';
 const SABR_KEY = 'sabrByTab';
 let serial = Promise.resolve();
-// Credentials stay in worker memory and are used only for the selected observed URL.
+// H13: chrome.storage.session persists to disk (LevelDB), so a captured SABR
+// request body is NOT memory-only. It is bounded (≤256 KB, one per tab),
+// expires after 15 minutes, and is cleared on tab close/navigation — see
+// sabrCapture() and clearSabrCapture(). The in-memory copy in
+// youtubeSabrObserved dies with the service worker.
+const SABR_TTL_MS = 15*60*1000;
+const now = () => Date.now();
+// H12: request headers are sensitive (Cookie/Authorization). They are kept in
+// worker memory only, never in storage. A header is retained long-term only
+// for a URL already identified as media/downloadable (see isMediaCandidate);
+// every other request's headers live at most 30 s in pendingHeaders so a
+// browser download created for that URL can still be promoted (see
+// promoteHeaders). Retained authorization is dropped after 60 s unused and
+// the whole entry after 5 minutes (see pruneHeaderStores).
+const HEADER_AUTH_TTL_MS = 60*1000, HEADER_ENTRY_TTL_MS = 5*60*1000, HEADER_PENDING_TTL_MS = 30*1000;
 const requestContext = new Map();
+const pendingHeaders = new Map();
+const mediaSeen = new Map();
+const MEDIA_URL_PATTERN = /\.(mp4|webm|mov|m4v|mp3|m4a|ogg|wav|m3u8|mpd|m4s|ts|aac|flac)(?:[?#]|$)/i;
+function isMediaCandidate(tabId, url) {
+  if (MEDIA_URL_PATTERN.test(url)) return true;
+  try { const u = new URL(url); if ((u.hostname === 'googlevideo.com' || u.hostname.endsWith('.googlevideo.com')) && u.pathname === '/videoplayback') return true; } catch {}
+  return mediaSeen.get(tabId)?.has(url) || false;
+}
+function noteMediaUrl(tabId, url) {
+  let seen = mediaSeen.get(tabId);
+  if (!seen) { seen = new Set(); mediaSeen.set(tabId, seen); if (mediaSeen.size > 50) mediaSeen.delete(mediaSeen.keys().next().value); }
+  seen.add(url); if (seen.size > 100) seen.delete(seen.keys().next().value);
+  promoteHeaders(tabId, url);
+}
+function storeHeaderEntry(map, tabId, url, entry) {
+  let tab = map.get(tabId);
+  if (!tab) { tab = new Map(); map.set(tabId, tab); if (map.size > 50) map.delete(map.keys().next().value); }
+  tab.set(url, entry); if (tab.size > 100) tab.delete(tab.keys().next().value);
+}
+function promoteHeaders(tabId, url) {
+  const entry = pendingHeaders.get(tabId)?.get(url);
+  if (entry) storeHeaderEntry(requestContext, tabId, url, entry);
+}
+function pruneHeaderStores() {
+  const t = now();
+  for (const [tabId, tab] of pendingHeaders) {
+    for (const [url, entry] of tab) if (t - entry.at > HEADER_PENDING_TTL_MS) tab.delete(url);
+    if (!tab.size) pendingHeaders.delete(tabId);
+  }
+  for (const [tabId, tab] of requestContext) {
+    for (const [url, entry] of tab) {
+      if (t - entry.at > HEADER_ENTRY_TTL_MS) { tab.delete(url); continue; }
+      if (t - entry.at > HEADER_AUTH_TTL_MS) delete entry.headers.authorization;
+    }
+    if (!tab.size) requestContext.delete(tabId);
+  }
+}
+function clearHeaderStores(tabId) { requestContext.delete(tabId); pendingHeaders.delete(tabId); mediaSeen.delete(tabId); }
 const youtubePlayers=new Map(), youtubeObserved=new Map(), youtubeSabrObserved=new Map(), youtubeSabrSeed=new Map();
 function rememberSabrCapture(tabId,seed){
-  youtubeSabrObserved.set(tabId,seed);
+  const entry={url:seed.url,requestBody:seed.requestBody,capturedAt:now()};
+  youtubeSabrObserved.set(tabId,entry);
   if(youtubeSabrObserved.size>50)youtubeSabrObserved.delete(youtubeSabrObserved.keys().next().value);
-  updateSession(SABR_KEY,map=>{map[tabId]={url:seed.url,requestBody:seed.requestBody};}).catch(()=>{});
+  updateSession(SABR_KEY,map=>{map[tabId]=entry;}).catch(()=>{});
 }
 async function sabrCapture(tabId){
   const live=youtubeSabrObserved.get(tabId);
-  if(live)return live;
+  if(live){
+    if(now()-live.capturedAt>SABR_TTL_MS){clearSabrCapture(tabId);return undefined;}
+    return live;
+  }
   await serial;
   try{
     const data=await api.storage.session.get(SABR_KEY),stored=data[SABR_KEY]?.[tabId];
     if(stored&&typeof stored.url==='string'&&typeof stored.requestBody==='string'){
+      if(typeof stored.capturedAt!=='number'||now()-stored.capturedAt>SABR_TTL_MS){
+        updateSession(SABR_KEY,map=>{delete map[tabId];}).catch(()=>{});
+        return undefined;
+      }
       const capture={...stored,tabId};youtubeSabrObserved.set(tabId,capture);return capture;
     }
   }catch{}
@@ -40,14 +107,16 @@ api.webRequest.onBeforeRequest?.addListener(details=>{
 },{urls:['https://*.googlevideo.com/videoplayback*','https://googlevideo.com/videoplayback*']},['requestBody']);
 function rememberRequest(details) {
   if(details.tabId<0 || !httpUrl(details.url))return;
-  let tab=requestContext.get(details.tabId);
-  if(!tab){tab=new Map();requestContext.set(details.tabId,tab);if(requestContext.size>50)requestContext.delete(requestContext.keys().next().value);}
+  pruneHeaderStores();
   const headers={};
   for(const h of details.requestHeaders||[]) {
     const name=h.name.toLowerCase();
     if(['cookie','authorization','user-agent','referer','origin'].includes(name)&&typeof h.value==='string'&&h.value.length<=16384&&!/[\r\n]/.test(h.value))headers[name]=h.value;
   }
-  tab.set(details.url,headers);if(tab.size>100)tab.delete(tab.keys().next().value);
+  if(!Object.keys(headers).length)return;
+  const entry={headers,at:now()};
+  storeHeaderEntry(pendingHeaders,details.tabId,details.url,entry);
+  if(isMediaCandidate(details.tabId,details.url))storeHeaderEntry(requestContext,details.tabId,details.url,entry);
 }
 // Chromium (which now also defines `browser`) withholds Cookie and Referer unless extraHeaders is requested; Firefox has no such option.
 api.webRequest.onBeforeSendHeaders?.addListener(rememberRequest,{urls:['http://*/*','https://*/*']},['requestHeaders',...(api.webRequest.OnBeforeSendHeadersOptions?.EXTRA_HEADERS?['extraHeaders']:[])]);
@@ -63,7 +132,17 @@ async function discoverHls(tabId,url) {
   if(seen.has(url)||seen.size>=20)return;seen.add(url);hlsActive++;
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
   try {
-    const response=await fetch(url,{signal:controller.signal,credentials:'omit'});
+    // L8: manifests that need auth/referer failed silently with
+    // credentials:'omit'. Send the page's cookies and the captured referer
+    // for this manifest URL; fall back to 'omit' if that request fails.
+    const headerEntry=requestContext.get(tabId)?.get(url)||pendingHeaders.get(tabId)?.get(url);
+    const referer=headerEntry?.headers?.referer;
+    let response;
+    try {
+      response=await fetch(url,{signal:controller.signal,credentials:'include',headers:referer?{referer}:undefined});
+    } catch {
+      response=await fetch(url,{signal:controller.signal,credentials:'omit'});
+    }
     if(!response.ok)throw new Error('Manifest fetch failed.');
     const reader=response.body.getReader();let size=0;const chunks=[];
     while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>1048576){await reader.cancel();throw new Error('Manifest too large.');}chunks.push(value);}
@@ -74,14 +153,16 @@ async function discoverHls(tabId,url) {
   } catch {} finally {clearTimeout(timer);hlsActive--;}
 }
 function nativeSend(payload) {
+  // H14: extensionVersion rides on every native message.
+  const message={...payload,extensionVersion:EXTENSION_VERSION};
   return new Promise((resolve, reject) => {
     // Chrome callbacks retain useful runtime.lastError diagnostics.
-    if (!globalThis.browser) chrome.runtime.sendNativeMessage(HOST, payload, result => {
-      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else if (!result?.ok) reject(new Error(result?.error || 'The desktop app did not accept this download.'));
+    if (!globalThis.browser) chrome.runtime.sendNativeMessage(HOST, message, result => {
+      if (chrome.runtime.lastError) reject(new Error(friendlyError(chrome.runtime.lastError.message)));
+      else if (!result?.ok) reject(new Error(friendlyError(result?.error) || 'The desktop app did not accept this download.'));
       else resolve(result);
     });
-    else browser.runtime.sendNativeMessage(HOST, payload).then(result => result?.ok ? resolve(result) : reject(new Error(result?.error || 'Desktop rejected download.')), reject);
+    else browser.runtime.sendNativeMessage(HOST, message).then(result => result?.ok ? resolve(result) : reject(new Error(friendlyError(result?.error) || 'Desktop rejected download.')), error => reject(new Error(friendlyError(error?.message) || String(error))));
   });
 }
 async function enqueue(item, tabId) {
@@ -103,7 +184,8 @@ async function enqueue(item, tabId) {
   const url = httpUrl(sabr?.serverAbrStreamingUrl||item.url);
   if (!url) throw new Error('Only direct HTTP and HTTPS links are supported.');
   if (unsupported(url, item.mime) || item.unsupported) throw new Error(item.reason || 'DASH streams are unsupported.');
-  const requestHeaders=requestContext.get(tabId)?.get(url);
+  pruneHeaderStores();
+  const requestHeaders=requestContext.get(tabId)?.get(url)?.headers;
   return nativeSend({action: 'download', url, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: httpUrl(requestHeaders?.referer || item.referer) || undefined,requestHeaders});
 }
 function updateSession(key,change) {
@@ -127,12 +209,16 @@ async function remember(tabId, items) {
     for (const item of items.slice(0, 100)) {
       const url = httpUrl(item.url);
       if (!url || isFragment(url)) continue;
+      noteMediaUrl(tabId, url);
       const value={url, mime: String(item.mime || '').slice(0, 100), title: String(item.title || '').slice(0, 180), quality:String(item.quality||'').slice(0,40),bitrate:Number(item.bitrate)||0,format:String(item.format||'').slice(0,20),separateAudio:!!item.separateAudio,reason:String(item.reason||'').slice(0,180),unsupported: unsupported(url, item.mime)||!!item.unsupported};
       value.audioUrl=httpUrl(item.audioUrl)||undefined;
+      // L7: an invalid audioUrl must warn, not silently become undefined —
+      // otherwise a video downloads without audio and nobody knows why.
+      if(item.audioUrl&&!value.audioUrl)value.audioWarning='The separate audio link for this video was invalid and was ignored.';
       value.codecs=String(item.codecs||'').slice(0,200);
       value.masterUrl=httpUrl(item.masterUrl)||undefined;
       const existing=prior.findIndex(v=>v.url===url);
-      if(existing>=0){const previous=prior[existing];if(previous.format==='HLS'&&!item.format){if(value.title)previous.title=value.title;continue;}prior[existing]={...previous,...value,audioUrl:value.audioUrl||previous.audioUrl,codecs:value.codecs||previous.codecs,masterUrl:value.masterUrl||previous.masterUrl,title:value.title||previous.title,quality:value.quality||previous.quality,bitrate:value.bitrate||previous.bitrate,format:value.format||previous.format,separateAudio:value.separateAudio||previous.separateAudio,unsupported:value.unsupported||previous.unsupported,reason:value.reason||previous.reason};continue;}
+      if(existing>=0){const previous=prior[existing];if(previous.format==='HLS'&&!item.format){if(value.title)previous.title=value.title;continue;}prior[existing]={...previous,...value,audioUrl:value.audioUrl||previous.audioUrl,audioWarning:value.audioWarning||undefined,codecs:value.codecs||previous.codecs,masterUrl:value.masterUrl||previous.masterUrl,title:value.title||previous.title,quality:value.quality||previous.quality,bitrate:value.bitrate||previous.bitrate,format:value.format||previous.format,separateAudio:value.separateAudio||previous.separateAudio,unsupported:value.unsupported||previous.unsupported,reason:value.reason||previous.reason};continue;}
       prior.push(value);
     }
     map[tabId] = prior.slice(-100);
@@ -152,18 +238,23 @@ api.webRequest.onHeadersReceived.addListener(details => {
     if(!urls.includes(captured))urls.unshift(captured);
     youtubeObserved.set(details.tabId,urls.slice(0,100));
     if(youtubeObserved.size>50)youtubeObserved.delete(youtubeObserved.keys().next().value);
+    noteMediaUrl(details.tabId,captured);
   }
   if (details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) {
     remember(details.tabId, [{url: details.url, mime}]).catch(() => {});
   }
   if(/\.m3u8(?:[?#]|$)/i.test(details.url)||/mpegurl/i.test(mime))discoverHls(details.tabId,details.url);
 }, {urls: ['http://*/*', 'https://*/*']}, ['responseHeaders']);
-api.tabs.onRemoved.addListener(tabId => {youtubePlayers.delete(tabId);youtubeObserved.delete(tabId);clearSabrCapture(tabId);requestContext.delete(tabId);hlsSeen.delete(tabId);updateCache(map => { delete map[tabId]; }).catch(() => {});});
-api.tabs.onUpdated.addListener((tabId, change) => { if (change.status === 'loading') {youtubePlayers.delete(tabId);youtubeObserved.delete(tabId);clearSabrCapture(tabId);requestContext.delete(tabId);hlsSeen.delete(tabId);updateCache(map => { delete map[tabId]; }).catch(() => {});} });
+api.tabs.onRemoved.addListener(tabId => {youtubePlayers.delete(tabId);youtubeObserved.delete(tabId);clearSabrCapture(tabId);clearHeaderStores(tabId);hlsSeen.delete(tabId);updateCache(map => { delete map[tabId]; }).catch(() => {});});
+api.tabs.onUpdated.addListener((tabId, change) => { if (change.status === 'loading') {youtubePlayers.delete(tabId);youtubeObserved.delete(tabId);clearSabrCapture(tabId);clearHeaderStores(tabId);hlsSeen.delete(tabId);
+  // L12: the OK/! badge belongs to the old page — clear it when navigation starts.
+  api.action.setBadgeText?.({tabId, text: ''})?.catch?.(()=>{});
+  updateCache(map => { delete map[tabId]; }).catch(() => {});} });
 api.runtime.onInstalled.addListener(async () => {
   try {
     const current=await api.storage.local.get('interceptDownloads');
-    if(current.interceptDownloads===undefined)await api.storage.local.set({interceptDownloads:true});
+    // M16: the popup says interception is off by default — install that way.
+    if(current.interceptDownloads===undefined)await api.storage.local.set({interceptDownloads:false});
     await api.contextMenus.removeAll();
     api.contextMenus.create({id: 'awesome-link', title: 'Download with ST Download Manager', contexts: ['link', 'video', 'audio']});
     api.contextMenus.create({id: 'awesome-page', title: 'Find downloadable links on this page', contexts: ['page']});
@@ -175,10 +266,48 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     await enqueue({url: info.linkUrl || info.srcUrl, referer: tab?.url},tab?.id);
     await api.action.setBadgeText({tabId: tab.id, text: 'OK'});
   } catch (e) {
-    await api.storage.local.set({lastError: e.message});
+    await api.storage.local.set({lastError: friendlyError(e.message)});
     if (tab?.id) await api.action.setBadgeText({tabId: tab.id, text: '!'});
   }
 });
+// Labelled YouTube choices for one watch/shorts page: SABR selections from
+// the captured player first; if nothing was captured, ask the desktop for its
+// formats list (L10 — the native host + bridge already support the 'formats'
+// action, the extension just never sent it). Returns {ok, items, notice?}.
+async function youtubeChoices(tabId, tabUrl, {desktopFormats = false} = {}) {
+  let page;
+  try { page = new URL(tabUrl || 'https://invalid.local'); } catch { return {ok: true, items: []}; }
+  if (!['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(page.hostname)) return {ok: true, items: []};
+  const id = page.searchParams.get('v') || /^\/shorts\/([\w-]{11})/.exec(page.pathname)?.[1];
+  if (!/^[\w-]{11}$/.test(id || '')) return {ok: true, items: []};
+  await api.tabs.sendMessage(tabId, {action: 'refreshPlayer'}).catch(() => {});
+  const player = youtubePlayers.get(tabId);
+  if (player?.videoId === id) {
+    const capture = player.sabr ? await sabrCapture(tabId) : undefined;
+    const active = {...player, sabrUrl: capture?.url || player.sabrUrl};
+    let items = globalThis.youtubeMedia.choices(active, youtubeObserved.get(tabId) || []);
+    if (!capture && items.some(item => item.sabrSelection)) {
+      items = items.filter(item => !item.sabrSelection);
+      if (!items.length) return {ok: true, items, notice: 'Play this video for a few seconds so its streaming session can be captured, then reopen this menu.'};
+    }
+    return {ok: true, items};
+  }
+  if (!desktopFormats) return {ok: true, items: []};
+  const watchUrl = 'https://www.youtube.com/watch?v=' + id;
+  try {
+    const found = await nativeSend({action: 'formats', url: watchUrl});
+    const items = (found?.items || []).filter(item => item && typeof item.url === 'string').map(item => ({
+      url: httpUrl(item.url) || watchUrl, provider: 'youtube',
+      youtubeFormat: typeof item.youtubeFormat === 'string' ? item.youtubeFormat.slice(0, 80) : undefined,
+      format: String(item.format || 'MP4').slice(0, 20), outputFormat: item.outputFormat,
+      quality: String(item.quality || '').slice(0, 40), audioState: String(item.audioState || '').slice(0, 40),
+      title: String(item.title || 'YouTube video').slice(0, 180), bitrate: Number(item.bitrate) || 0
+    }));
+    return {ok: true, items};
+  } catch {
+    return {ok: true, items: [], notice: 'No YouTube formats captured yet. Play the video briefly, then reopen this menu. If the desktop app is not running, start it first.'};
+  }
+}
 api.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== api.runtime.id) return false;
   const task = async () => {
@@ -205,26 +334,26 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       const data = await api.storage.session.get(CACHE_KEY);
       return {ok: true, items: data[CACHE_KEY]?.[message.tabId] || []};
     }
+    if (message.action === 'listForTab' && !sender.tab) {
+      // M19: the popup asks for a tab's YouTube choices the same way the
+      // in-page menu does, so it shows labelled SABR formats, not raw URLs.
+      await serial;
+      return youtubeChoices(message.tabId, message.tabUrl, {desktopFormats: true});
+    }
     if (message.action === 'listForFrame' && sender.tab) {
       const page=new URL(sender.tab.url||'https://invalid.local');
       if(['www.youtube.com','youtube.com','m.youtube.com'].includes(page.hostname)) {
-        const id=page.searchParams.get('v')||/^\/shorts\/([\w-]{11})/.exec(page.pathname)?.[1];
-        if(!/^[\w-]{11}$/.test(id||''))return {ok:true,items:[]};
-        await api.tabs.sendMessage(sender.tab.id,{action:'refreshPlayer'}).catch(()=>{});
-        const player=youtubePlayers.get(sender.tab.id);
-        if(player?.videoId!==id)return {ok:true,items:[]};
-        const capture=player.sabr?await sabrCapture(sender.tab.id):undefined;
-        const active={...player,sabrUrl:capture?.url||player.sabrUrl};
-        let items=globalThis.youtubeMedia.choices(active,youtubeObserved.get(sender.tab.id)||[]);
-        if(!capture&&items.some(item=>item.sabrSelection)){
-          items=items.filter(item=>!item.sabrSelection);
-          if(!items.length)return {ok:true,items,notice:'Play this video for a few seconds so its streaming session can be captured, then reopen this menu.'};
-        }
-        return {ok:true,items};
+        return youtubeChoices(sender.tab.id, sender.tab.url);
       }
       await serial;
       const data = await api.storage.session.get(CACHE_KEY);
-      return {ok:true, items:(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url))};
+      let items=(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url));
+      // M18: only the clicked video/frame's media, not the whole tab. The
+      // content script sends the video's own URLs (and its HLS master URL,
+      // which matches variants through masterUrl).
+      const wanted=new Set([...(message.urls||[]), message.url].filter(Boolean));
+      if(wanted.size)items=items.filter(item=>wanted.has(item.url)||(item.masterUrl&&wanted.has(item.masterUrl)));
+      return {ok:true, items};
     }
     throw new Error('Unsupported extension request.');
   };
@@ -244,12 +373,15 @@ api.downloads.onCreated.addListener(async item => {
   try {
     const {interceptDownloads = false} = await api.storage.local.get('interceptDownloads');
     if (!interceptDownloads || !httpUrl(url) || item.state==='complete') return;
+    // This URL is now known to be downloadable, so its captured headers may
+    // be retained for the handoff (H12).
+    promoteHeaders(item.tabId, url);
     // IDM's observed ownership model: pause during handoff, resume on failure.
     await api.downloads.pause(item.id); paused=true;
     await sharedHandoff(url,item);accepted=true;
     await api.downloads.cancel(item.id);
   } catch (e) {
     if(paused&&!accepted)await api.downloads.resume(item.id).catch(()=>{});
-    await api.storage.local.set({lastError:accepted?`The browser download could not be canceled; ST Download Manager continues the transfer: ${e.message}`:`Browser download was kept: ${e.message}`});
+    await api.storage.local.set({lastError:accepted?`The browser download could not be canceled; ST Download Manager continues the transfer: ${friendlyError(e.message)}`:`Browser download was kept: ${friendlyError(e.message)}`});
   }
 });

@@ -1,7 +1,9 @@
 import { promises as fs } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { SabrStream } from 'googlevideo/sabr-stream';
 import { buildSabrFormat, EnabledTrackTypes } from 'googlevideo/utils';
 import { VideoPlaybackAbrRequest } from 'googlevideo/protos';
+import { assertPublicUrl, INACTIVITY_TIMEOUT_MS } from './http.mjs';
 
 const googleVideoSabr=value=>{
   const url=new URL(value);
@@ -33,21 +35,38 @@ export function normalizeSabrSession(value) {
   const poToken=seed?.streamerContext?.poToken?.length?Buffer.from(seed.streamerContext.poToken).toString('base64'):undefined;
   return {videoId:value.videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig:value.videoPlaybackUstreamerConfig,clientInfo,formats,videoItag,audioItag,requestBody:value.requestBody,poToken};
 }
-async function writeReadable(readable,file,signal,onChunk) {
-  const output=await fs.open(file,'w');
-  const reader=readable.getReader();
+// H3: FileHandle.write() appends at the current offset; writeFile()
+// replaces the whole file, so writing it once per chunk kept only the
+// last chunk. M5: a stalled stream fails instead of hanging forever.
+// throttle (M1) is awaited per chunk so the global speed limit applies.
+export async function writeReadable(readable, file, signal, onChunk, { throttle, timeoutMs = INACTIVITY_TIMEOUT_MS } = {}) {
+  const output = await fs.open(file, 'w');
+  const reader = readable.getReader();
   try {
-    for(;;){
+    for (;;) {
       signal.throwIfAborted();
-      const {done,value}=await reader.read();
-      if(done)break;
-      const chunk=Buffer.from(value.buffer,value.byteOffset,value.byteLength);
-      await output.writeFile(chunk);onChunk(chunk.length);
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error(`SABR transfer stalled: no data received for ${Math.round(timeoutMs / 1000)} seconds.`), { retryable: false })), timeoutMs);
+        timer.unref?.();
+      });
+      let result;
+      try {
+        result = await Promise.race([reader.read(), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+      const { done, value } = result;
+      if (done) break;
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      if (throttle) await throttle(chunk.length, signal);
+      await output.write(chunk);
+      onChunk(chunk.length);
     }
     await output.sync();
-  } finally {reader.releaseLock();await output.close();}
+  } finally { try { reader.releaseLock(); } catch { /* a pending read may still be outstanding after a stall */ } await output.close(); }
 }
-export async function downloadSabr({session,headers={},videoPath,audioPath,signal,onProgress=()=>{}}) {
+export async function downloadSabr({ session, headers = {}, videoPath, audioPath, signal, onProgress = () => {}, throttle } = {}) {
   const selected=normalizeSabrSession(session);
   let networkDownloaded=0,downloaded=0;
   const tracks={};
@@ -56,6 +75,14 @@ export async function downloadSabr({session,headers={},videoPath,audioPath,signa
   const commonHeaders={};
   for(const [name,value] of Object.entries(headers||{}))if(typeof value==='string'&&value)commonHeaders[name]=value;
   const fetchFunction=async(input,init={})=>{
+    // H1: the SABR library must only ever talk to YouTube's video servers.
+    // A captured session must not be able to redirect fetches at localhost
+    // or private hosts, and every fetch target is re-validated.
+    const target = new URL(String(input));
+    if (target.protocol !== 'https:' || !(target.hostname === 'googlevideo.com' || target.hostname.endsWith('.googlevideo.com'))) {
+      throw new Error('SABR fetch refused: only googlevideo.com hosts are allowed.');
+    }
+    await assertPublicUrl(target.href, { signal });
     const merged=new Headers(init.headers||{});
     for(const [name,value] of Object.entries(commonHeaders))if(!merged.has(name))merged.set(name,value);
     const response=await fetch(input,{...init,headers:merged,redirect:'follow'});
@@ -77,8 +104,8 @@ export async function downloadSabr({session,headers={},videoPath,audioPath,signa
   signal.addEventListener('abort',abort,{once:true});
   try {
     const streams=sabr.start({audioFormat:selected.audioItag,videoFormat:selected.videoItag,enabledTrackTypes:selected.videoItag===undefined?EnabledTrackTypes.AUDIO_ONLY:EnabledTrackTypes.VIDEO_AND_AUDIO,isPostLiveDvr:false});
-    const writes=[writeReadable(streams.audioStream,audioPath,signal,progress(selected.audioItag))];
-    if(selected.videoItag!==undefined)writes.push(writeReadable(streams.videoStream,videoPath,signal,progress(selected.videoItag)));
+    const writes=[writeReadable(streams.audioStream,audioPath,signal,progress(selected.audioItag),{throttle})];
+    if(selected.videoItag!==undefined)writes.push(writeReadable(streams.videoStream,videoPath,signal,progress(selected.videoItag),{throttle}));
     try {await Promise.all(writes);} catch(error){await sabr.abort().catch(()=>{});throw error;}
     return {downloaded,total,audioPath,videoPath:selected.videoItag===undefined?undefined:videoPath,duration:Math.max(Number(audioFormat.approxDurationMs)||0,Number(videoFormat?.approxDurationMs)||0)/1000};
   } finally {signal.removeEventListener('abort',abort);}

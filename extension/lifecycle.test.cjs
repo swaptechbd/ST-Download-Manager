@@ -6,16 +6,16 @@ const path=require('node:path');
 
 function harness(file,mode){
   const events=new Map(),observers=[],hosts=[],callbacks=new Set();
-  let calls=0,id='test-extension',removed=0;
+  let calls=0,id='test-extension',removed=0,dispatches=0;
   const runtime={get id(){return id;},sendMessage(){calls++;if(mode==='throw')throw new Error('Extension context invalidated.');if(mode==='reject')return Promise.reject(new Error('Extension context invalidated.'));return Promise.resolve({ok:true});},onMessage:{addListener(fn){callbacks.add(fn);},removeListener(fn){callbacks.delete(fn);}}};
   const addEventListener=(name,fn,options={})=>{events.set(name,fn);options.signal?.addEventListener('abort',()=>events.delete(name));};
   class Observer{constructor(fn){this.fn=fn;observers.push(this);}observe(){}unobserve(){}disconnect(){this.disconnected=true;}}
   const video={currentSrc:'https://example.test/video.mp4',src:'',querySelectorAll(){return[];},addEventListener, isConnected:true,getBoundingClientRect(){return {top:50,bottom:400,left:0,right:600,width:600,height:350};}};
   const document={title:'Video',documentElement:{appendChild(host){host.parentNode=this;}},querySelectorAll(selector){return selector==='video'?[video]:[];},addEventListener,
     createElement(){const host={style:{},remove(){removed++;},attachShadow(){return {querySelector(selector){return selector==='.chooser'?host.chooser||null:{addEventListener(){}};}};}};hosts.push(host);return host;}};
-  const context={chrome:{runtime},document,location:{href:'https://www.youtube.com/watch?v=wLdZWyLOJCI',origin:'https://www.youtube.com'},window:{},URL,AbortController,ResizeObserver:Observer,MutationObserver:Observer,addEventListener,removeEventListener(name){events.delete(name);},requestAnimationFrame(){return 1;},cancelAnimationFrame(){},setTimeout,clearTimeout,dispatchEvent(){},Event,innerHeight:800,innerWidth:1200};
+  const context={chrome:{runtime},document,location:{href:'https://www.youtube.com/watch?v=wLdZWyLOJCI',origin:'https://www.youtube.com'},window:{},URL,AbortController,ResizeObserver:Observer,MutationObserver:Observer,addEventListener,removeEventListener(name){events.delete(name);},requestAnimationFrame(){return 1;},cancelAnimationFrame(){},setTimeout,clearTimeout,setInterval,clearInterval,dispatchEvent(){dispatches++;},Event,innerHeight:800,innerWidth:1200};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,file),'utf8'),context);
-  return {context,events,observers,callbacks,hosts,video,get calls(){return calls;},get removed(){return removed;},invalidate(){id=undefined;}};
+  return {context,events,observers,callbacks,hosts,video,get calls(){return calls;},get removed(){return removed;},get dispatches(){return dispatches;},invalidate(){id=undefined;}};
 }
 for(const mode of ['throw','reject']){
   test(`content script cleans up after ${mode} from invalidated messaging`,async()=>{
@@ -38,6 +38,20 @@ for(const mode of ['throw','reject']){
 test('missing runtime ID retires page scripts without sending again',()=>{
   const h=harness('content.js','success');h.invalidate();h.events.get('scroll')();
   assert.equal(h.calls,1);assert.equal(h.removed,1);assert.equal(h.callbacks.size,0);
+});
+
+test('YouTube relay keeps asking for the player until it answers',async()=>{
+  const h=harness('youtube-relay.js','success');
+  const callback=[...h.callbacks][0];let reply;
+  callback({action:'refreshPlayer'},{id:'test-extension'},value=>{reply=value;});
+  await new Promise(resolve=>setTimeout(resolve,1300));
+  assert.ok(h.dispatches>=3);
+  assert.equal(reply,undefined);
+  await h.events.get('message')({source:h.context.window,origin:h.context.location.origin,data:{type:'awesome-player-response',data:{videoId:'wLdZWyLOJCI',formats:[]}}});
+  assert.equal(reply.ok,true);
+  const after=h.dispatches;
+  await new Promise(resolve=>setTimeout(resolve,700));
+  assert.equal(h.dispatches,after);
 });
 
 test('page scrolling dismisses chooser and does not pin an offscreen video button',async()=>{

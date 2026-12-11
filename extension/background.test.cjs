@@ -3,25 +3,27 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-function harness({initialData={},webRequest={}}={}) {
-  const events={},specs={},nativeRequests=[],downloadCalls=[];
+function harness({initialData={},webRequest={},nativeFormats}={}) {
+  const events={},specs={},nativeRequests=[],downloadCalls=[],badgeCalls=[];
+  const clock={now:Date.now()};
   const event=name=>({addListener(fn,filter,spec){events[name]=fn;specs[name]=spec;}});
   const data=structuredClone(initialData),downloads=new Map();
   const storage={async get(key){return structuredClone({[key]:data[key]});},async set(value){Object.assign(data,structuredClone(value));},async remove(key){delete data[key];}};
-  const browser={runtime:{id:'extension-id',onMessage:event('message'),onInstalled:event('installed'),async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));return {ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{}};
+  const browser={runtime:{id:'extension-id',getManifest:()=>({version:'0.1.7'}),onMessage:event('message'),onInstalled:event('installed'),async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));if(payload.action==='formats'&&nativeFormats!==undefined)return structuredClone(nativeFormats);return {ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{async setBadgeText(opts){badgeCalls.push(opts);}}};
   Object.assign(browser.downloads,{
     async pause(id){downloadCalls.push(['pause',id]);downloads.get(id).state='paused';},
     async resume(id){downloadCalls.push(['resume',id]);downloads.get(id).state='in_progress';},
     async cancel(id){downloadCalls.push(['cancel',id]);downloads.delete(id);}
   });
   browser.tabs.sendMessage=async()=>({ok:true});
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
-  return {events,specs,data,nativeRequests,downloadCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,Date:{now:()=>clock.now},btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
+  return {events,specs,data,clock,nativeRequests,downloadCalls,badgeCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
 }
-test('video selection forwards explicit one-click download intent',async()=>{
+test('video selection forwards explicit one-click download intent and the extension version',async()=>{
   const h=harness(),sender={id:'extension-id',tab:{id:3}};
   await h.request({action:'download',item:{url:'https://example.com/video.mp4',startNow:true}},sender);
   assert.equal(h.nativeRequests[0].startNow,true);
+  assert.equal(h.nativeRequests[0].extensionVersion,'0.1.7');
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},sender);
   assert.equal(h.nativeRequests[1].startNow,false);
 });
@@ -90,10 +92,10 @@ test('SABR choices are hidden until the browser captures a usable session',async
  await h.request({action:'playerResponse',data:{videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl:'https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999',ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[{itag:137,mimeType:'video/mp4',height:1080,qualityLabel:'1080p',bitrate:3000000},{itag:140,mimeType:'audio/mp4',bitrate:128000}]}},sender);
  const result=await h.request({action:'listForFrame'},sender);assert.equal(result.items.length,0);assert.match(result.notice,/captured/i);
 });
-test('fresh installs enable safe browser download handoff by default',async()=>{
+test('fresh installs leave browser download handoff off by default',async()=>{
  const h=harness();
  await h.events.installed();
- assert.equal(h.data.interceptDownloads,true);
+ assert.equal(h.data.interceptDownloads,false);
 });
 test('duplicate browser downloads share one native handoff',async()=>{
  const h=harness();h.data.interceptDownloads=true;
@@ -167,4 +169,79 @@ test('media cache is bounded, deduplicated, and cleared on navigation',async()=>
   assert.equal(result.items.length,100); assert.equal(new Set(result.items.map(i=>i.url)).size,100);
   h.events.updated(9,{status:'loading'});
   result=await h.request({action:'listForFrame'},sender); assert.equal(result.items.length,0);
+});
+
+test('headers for non-media URLs are not retained for downloads',async()=>{
+  const h=harness(),url='https://example.com/page.html';
+  h.events.requestHeaders({tabId:3,url,requestHeaders:[{name:'Cookie',value:'session=private'},{name:'Authorization',value:'Bearer secret'}]});
+  await h.request({action:'download',item:{url}},{id:'extension-id',tab:{id:3}});
+  assert.equal(h.nativeRequests[0].requestHeaders,undefined);
+});
+
+test('retained authorization expires after a minute and the whole entry after five',async()=>{
+  const h=harness(),url='https://example.com/video.mp4';
+  h.events.requestHeaders({tabId:3,url,requestHeaders:[{name:'Cookie',value:'session=test-only'},{name:'Authorization',value:'Bearer secret'}]});
+  h.clock.now+=61000;
+  // Any later request triggers the expiry sweep.
+  h.events.requestHeaders({tabId:3,url:'https://example.com/other.mp4',requestHeaders:[{name:'Cookie',value:'x=1'}]});
+  await h.request({action:'download',item:{url}},{id:'extension-id',tab:{id:3}});
+  assert.equal(h.nativeRequests[0].requestHeaders.cookie,'session=test-only');
+  assert.equal(h.nativeRequests[0].requestHeaders.authorization,undefined);
+  h.clock.now+=5*60*1000;
+  await h.request({action:'download',item:{url}},{id:'extension-id',tab:{id:3}});
+  assert.equal(h.nativeRequests[1].requestHeaders,undefined);
+});
+
+test('an expired stored SABR capture is ignored',async()=>{
+  const stream='https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999';
+  const player={videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl:stream,ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[
+    {itag:137,mimeType:'video/mp4; codecs="avc1"',height:1080,qualityLabel:'1080p',bitrate:3000000,lastModified:'1',approxDurationMs:'10000'},
+    {itag:140,mimeType:'audio/mp4; codecs="mp4a.40.2"',audioQuality:'AUDIO_QUALITY_MEDIUM',bitrate:128000,lastModified:'1',approxDurationMs:'10000'}]};
+  const h=harness({initialData:{sabrByTab:{8:{url:stream,requestBody:'AQID',capturedAt:Date.now()-16*60*1000}}}});
+  const sender={id:'extension-id',tab:{id:8,url:'https://www.youtube.com/watch?v=wLdZWyLOJCI'}};
+  await h.request({action:'playerResponse',data:player},sender);
+  const result=await h.request({action:'listForFrame'},sender);
+  assert.equal(result.items.length,0);assert.match(result.notice,/captured/i);
+});
+
+test('frame list shows only the clicked video, not the whole tab',async()=>{
+  const h=harness(),sender={id:'extension-id',tab:{id:3}};
+  await h.request({action:'remember',items:[{url:'https://example.com/a.mp4'},{url:'https://example.com/b.mp4'}]},sender);
+  const result=await h.request({action:'listForFrame',urls:['https://example.com/b.mp4'],url:'https://example.com/b.mp4'},sender);
+  assert.equal(result.items.length,1);assert.equal(result.items[0].url,'https://example.com/b.mp4');
+});
+
+test('popup YouTube list shows labelled SABR choices, not raw stream URLs',async()=>{
+  const h=harness(),sender={id:'extension-id',tab:{id:7,url:'https://www.youtube.com/watch?v=wLdZWyLOJCI'}};
+  const stream='https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999';
+  await h.request({action:'playerResponse',data:{videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl:stream,ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[
+    {itag:137,mimeType:'video/mp4; codecs="avc1"',height:1080,qualityLabel:'1080p',bitrate:3000000,lastModified:'1',approxDurationMs:'10000'},
+    {itag:140,mimeType:'audio/mp4; codecs="mp4a.40.2"',audioQuality:'AUDIO_QUALITY_MEDIUM',bitrate:128000,lastModified:'1',approxDurationMs:'10000'}]}},sender);
+  h.events.beforeRequest({requestId:'popup-sabr',tabId:7,url:stream,requestBody:{raw:[{bytes:Uint8Array.from([1,2,3]).buffer}]}});
+  h.events.response({requestId:'popup-sabr',tabId:7,url:stream,statusCode:200,type:'xmlhttprequest',responseHeaders:[{name:'Content-Type',value:'application/vnd.yt-ump'}]});
+  const result=await h.request({action:'listForTab',tabId:7,tabUrl:'https://www.youtube.com/watch?v=wLdZWyLOJCI'},{id:'extension-id'});
+  const item=result.items.find(value=>value.quality==='1080p');assert.ok(item);
+  assert.deepEqual(item.sabrSelection,{videoItag:137,audioItag:140});
+});
+
+test('popup YouTube list falls back to the desktop formats list when nothing was captured',async()=>{
+  const h=harness({nativeFormats:{ok:true,items:[{url:'https://www.youtube.com/watch?v=wLdZWyLOJCI',youtubeFormat:'137+140',format:'MP4',quality:'1080p',audioState:'Video + audio',title:'Desktop formats',outputFormat:'mp4'}]}});
+  const result=await h.request({action:'listForTab',tabId:9,tabUrl:'https://www.youtube.com/watch?v=wLdZWyLOJCI'},{id:'extension-id'});
+  assert.equal(result.items.length,1);assert.equal(result.items[0].quality,'1080p');assert.equal(result.items[0].youtubeFormat,'137+140');
+  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.7');
+});
+
+test('an invalid separate audio URL warns instead of silently dropping audio',async()=>{
+  const h=harness(),sender={id:'extension-id',tab:{id:3}};
+  await h.request({action:'remember',items:[{url:'https://example.com/video.mp4',audioUrl:'not a url'}]},sender);
+  const item=(await h.request({action:'listForFrame'},sender)).items[0];
+  assert.equal(item.audioUrl,undefined);assert.match(item.audioWarning,/invalid/i);
+});
+
+test('navigation clears the download badge',async()=>{
+  const h=harness();
+  await h.events.context({menuItemId:'awesome-link',linkUrl:'https://example.com/video.mp4'},{id:3});
+  assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'OK');
+  h.events.updated(3,{status:'loading'});
+  assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'');
 });

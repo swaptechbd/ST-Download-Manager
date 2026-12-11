@@ -17,7 +17,7 @@ test('direct adaptive tracks download separately and complete as audible MP4',as
   await run(ffmpeg,['-v','error','-f','lavfi','-i','sine=frequency=440','-t','1','-c:a','aac',path.join(root,'audio.m4a')],{windowsHide:true});
   const server=http.createServer(async(req,res)=>{try{const bytes=await fs.readFile(path.join(root,path.basename(req.url)));res.setHeader('content-length',bytes.length);res.end(req.method==='HEAD'?undefined:bytes);}catch{res.writeHead(404);res.end();}});
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
-  const engine=await new DownloadEngine({dataDirectory:path.join(root,'state'),downloadDirectory:path.join(root,'out'),tickMs:20}).init();
+  const engine=await new DownloadEngine({dataDirectory:path.join(root,'state'),downloadDirectory:path.join(root,'out'),tickMs:20,allowPrivateHosts:true}).init();
   t.after(async()=>{await engine.close();server.closeAllConnections();await new Promise(r=>server.close(r));await fs.rm(root,{recursive:true,force:true});});
   const base=`http://127.0.0.1:${server.address().port}`;
   await engine.add({url:base+'/video.mp4',audioUrl:base+'/audio.m4a',filename:'Captured.mp4',outputFormat:'mp4'});
@@ -30,7 +30,7 @@ test('direct adaptive tracks download separately and complete as audible MP4',as
 test('separate HLS video and audio produce an MP4 with both decodable tracks', async t => {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'awesome-mux-'));
   const run=promisify(execFile);
-  const engine=await new DownloadEngine({dataDirectory:path.join(root,'state'),downloadDirectory:path.join(root,'out'),tickMs:20}).init();
+  const engine=await new DownloadEngine({dataDirectory:path.join(root,'state'),downloadDirectory:path.join(root,'out'),tickMs:20,allowPrivateHosts:true}).init();
   const server=http.createServer(async (req,res)=>{
     if(req.url==='/master.m3u8') return res.end('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO="audio"\nvideo.m3u8');
     if(req.url.endsWith('.m3u8')) return res.end(`#EXTM3U\n#EXTINF:1,\n${req.url.startsWith('/audio')?'audio.aac':'video.ts'}\n#EXT-X-ENDLIST`);

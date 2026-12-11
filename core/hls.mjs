@@ -41,8 +41,8 @@ export function parseHls(text, base) {
   if (!segments.length || segments.length > 20000) throw new Error('HLS playlist has no segments or exceeds the 20,000 segment limit.');
   return { urls: map ? [map, ...segments] : segments, duration, extension: map ? '.mp4' : '.ts' };
 }
-export async function fetchPlaylist(url, headers, signal) {
-  const response = await request(url, { headers, signal });
+export async function fetchPlaylist(url, headers, signal, { allowPrivateHosts = false } = {}) {
+  const response = await request(url, { headers, signal, allowPrivateHosts });
   try {
     if (response.statusCode !== 200) throw new Error(`Playlist returned HTTP ${response.statusCode}.`);
     const buffers = []; let length = 0;
@@ -50,14 +50,14 @@ export async function fetchPlaylist(url, headers, signal) {
     return { text: Buffer.concat(buffers).toString('utf8'), url: response.finalUrl };
   } finally { response.destroy(); }
 }
-export async function resolveHls(url, headers, signal, depth = 0, source = url) {
+export async function resolveHls(url, headers, signal, depth = 0, source = url, { allowPrivateHosts = false } = {}) {
   if (depth > 3) throw new Error('Too many nested HLS playlists.');
-  const playlist = await fetchPlaylist(url, scopedHeaders(headers, source, url), signal);
+  const playlist = await fetchPlaylist(url, scopedHeaders(headers, source, url), signal, { allowPrivateHosts });
   const plan = parseHls(playlist.text, playlist.url);
   if (plan.variants) {
     const chosen = plan.variants[0];
-    const video = await resolveHls(chosen.url, headers, signal, depth + 1, source);
-    if (chosen.audioUrl) video.audio = await resolveHls(chosen.audioUrl, headers, signal, depth + 1, source);
+    const video = await resolveHls(chosen.url, headers, signal, depth + 1, source, { allowPrivateHosts });
+    if (chosen.audioUrl) video.audio = await resolveHls(chosen.audioUrl, headers, signal, depth + 1, source, { allowPrivateHosts });
     return video;
   }
   return { ...plan, source, identity: createHash('sha256').update(JSON.stringify(plan.urls)).digest('hex') };

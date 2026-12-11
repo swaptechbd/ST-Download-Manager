@@ -50,3 +50,18 @@ test('SABR avoids unobserved direct URLs and does not treat muxed itags as adapt
  assert.equal(choices(data,[url(18)])[0].url,url(18));
  assert.equal(choices(data,[url(18)])[0].sabrSelection,undefined);
 });
+test('VP9/AV1/WebM qualities and other-language audio are listed, not dropped',()=>{
+ const data=player([
+  {itag:137,url:url(137),mimeType:'video/mp4; codecs="avc1"',height:1080},
+  {itag:248,url:url(248),mimeType:'video/webm; codecs="vp09"',height:1080},
+  {itag:380,url:url(380),mimeType:'video/mp4; codecs="av01"',height:1080},
+  audio,
+  {itag:141,url:url(141),mimeType:'audio/mp4; codecs="mp4a.40.2"',bitrate:96000,audioTrack:{id:'es',audioIsDefault:false}}
+ ]);
+ const result=choices(data);
+ assert.equal(result.filter(x=>x.quality==='1080p').length,3);
+ assert.ok(result.some(x=>x.format==='WebM'));
+ assert.ok(result.some(x=>x.codec==='VP9'));
+ assert.ok(result.some(x=>x.codec==='AV1'));
+ assert.ok(result.some(x=>x.quality==='Audio · es'));
+});

@@ -38,6 +38,7 @@ async function findBrowserExecutable(browser, environment = process.env) {
 }
 
 async function openBrowser(browser, environment = process.env) {
+  if (process.platform !== 'win32') throw new Error('Browser setup is only available on Windows.');
   definitionFor(browser);
   const executable = await findBrowserExecutable(browser, environment);
   if (!executable) throw new Error(`${browser} was not found.`);
@@ -49,6 +50,7 @@ async function openBrowser(browser, environment = process.env) {
   return { browser };
 }
 async function openExtensionStore(browser, environment = process.env) {
+  if (process.platform !== 'win32') throw new Error('Browser setup is only available on Windows.');
   const { STORE_URL, storeBrowser } = require('./extension-store.cjs');
   if (!storeBrowser(browser)) throw new Error('No published store extension is configured for this browser.');
   const executable = await findBrowserExecutable(browser, environment);
@@ -60,4 +62,17 @@ async function openExtensionStore(browser, environment = process.env) {
   });
   return { browser };
 }
-module.exports = { DEFINITIONS, definitionFor, findBrowserExecutable, openBrowser, openExtensionStore };
+// C4: open the browser's own extensions page (used by the integration guide).
+async function openExtensions(browser, environment = process.env) {
+  if (process.platform !== 'win32') throw new Error('Browser setup is only available on Windows.');
+  const definition = definitionFor(browser);
+  const executable = await findBrowserExecutable(browser, environment);
+  if (!executable) throw new Error(`${browser} was not found.`);
+  await new Promise((resolve, reject) => {
+    const child = spawn(executable, [definition.url], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+  return { browser };
+}
+module.exports = { DEFINITIONS, definitionFor, findBrowserExecutable, openBrowser, openExtensionStore, openExtensions };

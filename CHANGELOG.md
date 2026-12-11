@@ -1,0 +1,138 @@
+# Changelog
+
+All notable changes to ST Download Manager are documented here.
+Version numbers follow `package.json` (the single source of truth).
+
+## [0.1.7] — 2026-12-11
+
+Security and reliability release. Every issue found in the full A-Z audit
+of v0.1.6 is fixed.
+
+### Security
+
+- **Updater verified (C1, C2):** one updater only, driven by
+  `desktop/updater.cjs`. Updates are downloaded over HTTPS only (max
+  5 redirects, 512 MB cap), the file name is validated against path
+  traversal, and the installer is checked against the release's published
+  `SHA256SUMS.txt` — a missing or mismatched checksum aborts the update.
+  Downgrades are rejected by semver comparison. All update sources now
+  point at `codewithriyad/ST-Download-Manager`.
+- **No fake video on mux failure (C5):** the `lavfi` blue-frame fallback
+  is removed. If remux and re-encode both fail, the real ffmpeg error is
+  thrown and partial output is deleted.
+- **Download integrity (C7):** `assemble()` verifies part sizes add up to
+  the expected total, and server-provided `Content-MD5` / `x-goog-hash`
+  values are checked when present.
+- **HLS resume (C6):** each segment's expected size is recorded; a
+  truncated segment is re-downloaded instead of being treated as done.
+- **SSRF protection (H1):** download, HLS and SABR URLs are resolved and
+  loopback / private / CGNAT / link-local / IPv6-ULA hosts are blocked,
+  on every redirect.
+- **yt-dlp hardened (H4, H5):** video URLs must be public http(s), with a
+  timeout, a stdout cap, and the real error surfaced. The
+  `--no-check-certificates` helper is deleted.
+- **HTML injection (H9):** release and playlist titles are inserted with
+  `textContent`/DOM, not `innerHTML`.
+- **Extension credentials (H12, H13):** headers are kept only for
+  media/downloadable URLs, and SABR session bodies stay in worker memory.
+- **Browser registration (H15, H16):** unpacked-extension detection no
+  longer trusts a name/string alone — an unpacked copy only counts when
+  its background script is byte-identical to the shipped one. The
+  extension's native host is now `com.swaptech.stdownloadmanager`
+  (it was `com.awesome.downloader`, which the desktop never registered,
+  so native messages could not reach the desktop at all).
+  `allowed_origins` is rewritten on every rescan to exactly the
+  extensions currently installed, and the manual
+  `register-native-host.ps1` script writes the same host name, the same
+  AppData location and exactly one origin.
+
+### Fixed
+
+- **Broken buttons (C3, C4):** Open / Open-folder / Checksum now have
+  real IPC handlers (path confined to the download folder, algorithm
+  allowlist `sha256|sha1|md5`); "Open extensions page" works via the new
+  `openExtensions()` in `browser-setup.cjs`.
+- **Firefox identity (C8):** one canonical add-on ID,
+  `st-download-manager@swaptechbd.com`, shared by the Firefox manifest,
+  the desktop registration code and its test — Firefox discovery now
+  works.
+- **Updater honesty (H7):** a failed update check reports "could not
+  check for updates" instead of claiming "up to date".
+- **Resume after restart (H2):** SABR/auth downloads that cannot survive
+  a restart are marked non-resumable instead of silently failing with 403.
+- **Chunk writes (H3):** `downloadUnranged()` and SABR use `out.write()`
+  per chunk (was `writeFile()`), with a multi-chunk regression test.
+- **Speed limit (M1):** the global throttle now applies to SABR too.
+- **Atomic assembly (M2):** downloads assemble to a temp file with
+  `fsync` + rename, with a free-space check first.
+- **Paired resume (M3), SABR retry (M4):** paired tracks resume from
+  their ranges; SABR no longer wipes its parts directory and retries.
+- **Stall watchdog (M5):** 120 s inactivity watchdog on transfers; the
+  YouTube path now has a 2 h timeout instead of none.
+- **Size cap (M6):** 1 TiB hard cap plus free-space checks.
+- **403 handling (M7):** only 429/503 with `Retry-After` count as a
+  capacity signal; the connection limit now expires after 60 s.
+  Capacity failures propagate to the coordinator instead of being
+  retried silently per segment: several failures restart the download
+  once as a single connection after the requested delay, a single
+  failed segment is retried on its own, and a server that refuses
+  every segment waits out the delay (still cancellable) before the
+  single-connection restart. Long cooldowns (> 60 s) still stop
+  immediately with the requested wait time.
+- **History checkpoint (M9):** `persist()` creates its directory
+  first, so shutting down after the data folder was removed no longer
+  crashes.
+- **Duplicate downloads (M8):** the duplicate check is wired into the
+  add form; wildcard expansion runs on submit.
+- **Corrupt history (M9):** a corrupt `downloads.json` recovers from
+  `.bak`, or is quarantined; data lives in the OS app-data folder with
+  migration from the old `~/.ST Download Manager` location.
+- **File names (M10):** validated (illegal characters, reserved names,
+  trailing dot/space, length).
+- **Scheduler (M11):** Start Queue no longer starts scheduled items.
+- **Dark theme (M13):** real `[data-theme="dark"]` rules in `styles.css`.
+- **Categories (M14):** "Audio" everywhere.
+- **Settings that did nothing (H8):** prevent-sleep, completion chime and
+  the video-quality picker are wired through preload → IPC → engine;
+  auto-shutdown, auto-cleanup, verify-integrity and show-completed were
+  removed from the UI instead of pretending to work.
+- **Extension defaults and detection (M16–M22, L7–L12):** intercept is
+  off by default everywhere; live/encrypted HLS is labelled, not offered
+  as downloadable; "download this video" shows only that video's media;
+  the popup shows labelled SABR formats like the in-page menu; VP9/AV1/
+  WebM and non-default audio tracks are included; errors are friendly
+  and consistent.
+- **Registration robustness (H10, H11):** the 15 s poll runs only while
+  the integration dialog is open; native-host and Firefox manifest files
+  are verified before registry writes; `.bak` files are pruned to the
+  newest 3; `NativeHostLauncher.cs` is hash-checked before compiling.
+
+### Release / docs / CI
+
+- One version everywhere (H6, R8): `0.1.7` in `package.json`,
+  `package-lock.json` and both extension manifests; `npm run bump`
+  (`update_version.py`) now updates all of them and fails loudly.
+- README download link fixed (R1) — it pointed at a broken
+  `Swap Tech/...` URL for a 5-versions-old tag; it now points directly
+  at the v0.1.7 installer.
+- Documentation rebranded (R6): `INSTALL.md`, `PRIVACY.md`,
+  `CHROME-WEB-STORE.md` and `integration/README.md` no longer say
+  "Awesome Downloader"; contributor issue links point at the real repo.
+- `appId` is now `com.swaptech.stdownloadmanager` (R10); the duplicate
+  unreferenced `bin/yt-dlp.exe` (23 MB) is removed — runtime uses
+  `tools/yt-dlp.exe`; test files (`*.test.cjs`) no longer ship inside
+  the packaged app. Dead scripts `change_credits.py` and
+  `rename_project.py` and the stray empty `node` /
+  `st-download-manager@0.1.0` entries are deleted (R9).
+- CI (R3, R4, R5): the build workflow runs `npm ci` and `npm test`
+  before building and no longer uploads artifacts from failed builds;
+  the release workflow verifies the tag matches `package.json`, builds
+  the NSIS installer and the portable executable, and publishes both
+  with a combined `SHA256SUMS.txt`.
+- Builds are unsigned (no code-signing certificate); the installer
+  states this in the README.
+
+## [0.1.6] — 2026-12-05
+
+- Windows installer (NSIS) with SHA-256 checksum file.
+- Extension / desktop version sync fixes; Windows tests green.

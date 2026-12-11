@@ -1,6 +1,6 @@
 {
   "name": "st-download-manager",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "A Windows download manager with segmented transfers and browser video capture",
   "main": "desktop/main.cjs",
   "private": true,
@@ -27,7 +27,7 @@
     "playwright": "^1.58.2"
   },
   "build": {
-    "appId": "com.awesomedownloader.desktop",
+    "appId": "com.swaptech.stdownloadmanager",
     "productName": "ST Download Manager",
     "directories": {
       "output": "release"
@@ -41,7 +41,8 @@
       "extension/**/*",
       "THIRD-PARTY.md",
       "LICENSE",
-      "package.json"
+      "package.json",
+      "!**/*.test.cjs"
     ],
     "asar": true,
     "extraResources": [
@@ -86,13 +87,6 @@
           "NativeHostLauncher.cs",
           "README.md",
           "register-native-host.ps1"
-        ]
-      },
-      {
-        "from": "bin",
-        "to": "bin",
-        "filter": [
-          "**/*"
         ]
       },
       {

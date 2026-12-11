@@ -1,120 +1,85 @@
 
-async function checkForUpdates(win) {
-  const electron = require("electron");
-  const app = electron.app;
-  const dialog = electron.dialog;
-  const shell = electron.shell;
-  const BrowserWindow = electron.BrowserWindow;
-  const path = require("path");
-  const fs = require("fs");
-  const os = require("os");
-  const { spawn } = require("child_process");
+// Shared helpers (top-level so both the app and the IPC handlers can use them).
+const nodeFs = require('node:fs');
+const nodeFsPromises = require('node:fs/promises');
+const nodeCrypto = require('node:crypto');
+const { spawn: spawnProcess } = require('node:child_process');
 
-  const targetWin = win || (BrowserWindow ? BrowserWindow.getFocusedWindow() : null);
+const YTDLP_STDOUT_MAX_BYTES = 8 * 1024 * 1024; // H4: stdout cap
+const YTDLP_STDERR_MAX_BYTES = 1024 * 1024;
+const HASH_ALGORITHMS = new Set(['sha256', 'sha1', 'md5']); // C3 allowlist
 
-  let currentVersion = "";
-  try {
-    currentVersion = app ? app.getVersion() : "";
-  } catch (_) {}
-  if (!currentVersion) {
-    try {
-      currentVersion = require("../package.json").version;
-    } catch (_) {
-      currentVersion = "0.1.3";
-    }
+// H4: only public http(s) video URLs reach yt-dlp.
+function validateVideoUrl(value) {
+  let parsed;
+  try { parsed = new URL(String(value || '')); } catch { throw new Error('Enter a valid video address.'); }
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Video addresses must begin with http:// or https://.');
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host === '::1' || host === '[::1]'
+    || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+    throw new Error('Video addresses must be public web addresses.');
   }
+  return parsed.toString();
+}
 
-  const cleanCurrent = currentVersion.replace(/^v/i, "").trim();
+function ytDlpExecutable(app) {
+  if (process.platform === 'win32') {
+    const base = app.isPackaged ? nodeFs.existsSync(require('node:path').join(process.resourcesPath, 'tools')) ? require('node:path').join(process.resourcesPath, 'tools') : require('node:path').join(__dirname, '..', 'tools') : require('node:path').join(__dirname, '..', 'tools');
+    return require('node:path').join(base, 'yt-dlp.exe');
+  }
+  return 'yt-dlp'; // macOS/Linux: the yt-dlp binary on PATH (M15: no .exe assumed).
+}
 
+// H4: run yt-dlp once with a timeout, a stdout cap, and the real error surfaced.
+function runYtDlpJson(executable, args, { timeoutMs = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0), settled = false;
+    let proc;
+    try { proc = spawnProcess(executable, args, { windowsHide: true }); }
+    catch (error) { reject(new Error(`Could not start yt-dlp: ${error.message}`)); return; }
+    const timer = setTimeout(() => { if (!settled) { settled = true; try { proc.kill('SIGKILL'); } catch {} reject(new Error('yt-dlp timed out.')); } }, timeoutMs);
+    proc.stdout.on('data', chunk => {
+      if (settled) return;
+      stdout = Buffer.concat([stdout, chunk]);
+      if (stdout.length > YTDLP_STDOUT_MAX_BYTES) { settled = true; clearTimeout(timer); try { proc.kill('SIGKILL'); } catch {} reject(new Error('yt-dlp returned more data than expected.')); }
+    });
+    proc.stderr.on('data', chunk => { if (stderr.length < YTDLP_STDERR_MAX_BYTES) stderr = Buffer.concat([stderr, chunk.subarray(0, YTDLP_STDERR_MAX_BYTES - stderr.length)]); });
+    proc.on('error', error => { if (settled) return; settled = true; clearTimeout(timer); reject(new Error(`Could not start yt-dlp: ${error.message}`)); });
+    proc.on('close', code => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      if (code !== 0) { reject(new Error(stderr.toString('utf8').trim() || `yt-dlp exited with code ${code}.`)); return; }
+      try { resolve(JSON.parse(stdout.toString('utf8'))); }
+      catch { reject(new Error('yt-dlp returned data that could not be read.')); }
+    });
+  });
+}
+
+// M9: recover a corrupt downloads.json from its backup before the engine loads it.
+// Returns { recovered, reset }: reset means both files were unusable and the
+// corrupt file was quarantined so the app can start with an empty history.
+async function recoverDownloadHistory(dataDirectory) {
+  const statePath = require('node:path').join(dataDirectory, 'downloads.json');
+  const backupPath = `${statePath}.bak`;
   try {
-    const res = await fetch("https://api.github.com/repos/thisisriyad688007/ST-Download-Manager/releases/latest", {
-      headers: { "User-Agent": "ST-Download-Manager" }
-    });
-    if (!res.ok) throw new Error("GitHub API responded with HTTP " + res.status);
-    const data = await res.json();
-    
-    const remoteTag = (data.tag_name || data.name || "").trim();
-    const cleanRemote = remoteTag.replace(/^v/i, "").trim();
-
-    if (cleanRemote && cleanRemote !== cleanCurrent) {
-      const choice = await dialog.showMessageBox(targetWin, {
-        type: "info",
-        title: "Update Available",
-        message: `A new version (v${cleanRemote}) is available!`,
-        detail: `Current version: v${cleanCurrent}
-
-Would you like to automatically download and install this update now?`,
-        buttons: ["Download & Install Update", "Later"],
-        defaultId: 0,
-        cancelId: 1
-      });
-
-      if (choice.response === 0) {
-        // ১. Assets থেকে .exe ফাইল খুঁজে বের করা
-        const assets = data.assets || [];
-        const exeAsset = assets.find(a => a.name && a.name.toLowerCase().endsWith(".exe"));
-
-        if (!exeAsset || !exeAsset.browser_download_url) {
-          // কোনো exe অ্যাসেট না থাকলে ওয়েব পেজ ফলব্যাক
-          if (data.html_url) shell.openExternal(data.html_url);
-          return;
-        }
-
-        // ২. ব্যবহারকারীকে ডাউনলোড শুরুর নিশ্চিত বার্তা দেওয়া
-        dialog.showMessageBox(targetWin, {
-          type: "info",
-          title: "Downloading Update...",
-          message: `Downloading ST Download Manager v${cleanRemote}`,
-          detail: "The update is downloading in the background. The installer will automatically launch when ready. Please wait a moment."
-        });
-
-        // ৩. টেম্প ফোল্ডারে ডাউনলোড করা
-        const tempFilePath = path.join(os.tmpdir(), exeAsset.name);
-        const fileStream = fs.createWriteStream(tempFilePath);
-
-        const dlRes = await fetch(exeAsset.browser_download_url);
-        if (!dlRes.ok) throw new Error("Failed to download update installer: HTTP " + dlRes.status);
-
-        const reader = dlRes.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          fileStream.write(Buffer.from(value));
-        }
-        fileStream.end();
-
-        await new Promise(resolve => fileStream.on("finish", resolve));
-
-        // ৪. স্বয়ংক্রিয়ভাবে ইনস্টলার চালু করা এবং অ্যাপ বন্ধ করা
-        const confirmInstall = await dialog.showMessageBox(targetWin, {
-          type: "info",
-          title: "Update Ready",
-          message: "Update downloaded successfully!",
-          detail: "Click \"Restart & Install\" to finish updating.",
-          buttons: ["Restart & Install", "Cancel"],
-          defaultId: 0
-        });
-
-        if (confirmInstall.response === 0) {
-          spawn(tempFilePath, [], { detached: true, stdio: "ignore" }).unref();
-          app.quit();
-        }
-      }
-    } else {
-      await dialog.showMessageBox(targetWin, {
-        type: "info",
-        title: "Check for Updates",
-        message: "ST Download Manager is up to date!",
-        detail: `You are running the latest version (v${cleanCurrent}).`
-      });
+    const raw = await nodeFsPromises.readFile(statePath, 'utf8');
+    JSON.parse(raw);
+    await nodeFsPromises.copyFile(statePath, backupPath).catch(() => {});
+    return { recovered: false, reset: false };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { recovered: false, reset: false };
+    if (error instanceof SyntaxError || /Unexpected token|not valid JSON|JSON/i.test(error.message)) {
+      try {
+        const backup = await nodeFsPromises.readFile(backupPath, 'utf8');
+        JSON.parse(backup);
+        await nodeFsPromises.copyFile(backupPath, statePath);
+        return { recovered: true, reset: false };
+      } catch { /* Backup is missing or corrupt too; quarantine below. */ }
+      const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
+      await nodeFsPromises.rename(statePath, `${statePath}.corrupt-${stamp}`).catch(() => {});
+      return { recovered: false, reset: true };
     }
-  } catch (err) {
-    await dialog.showMessageBox(targetWin, {
-      type: "warning",
-      title: "Update Check Failed",
-      message: "Unable to check or download updates.",
-      detail: err.message || "Please check your internet connection."
-    });
+    throw error;
   }
 }
 
@@ -126,11 +91,10 @@ if (process.argv.includes('--native-host')) {
 } else {
   const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Tray, Menu, nativeImage, Notification } = require('electron');
   app.setName('ST Download Manager');
-  // AppData writes can be virtualized when launched by an MSIX development app.
-  // Chrome launched normally must see the same connector, bridge, and history.
-  const sharedDataDirectory = path.join(app.getPath('home'), '.ST Download Manager');
+  // M9: history/settings live in the OS user-data folder (AppData on Windows),
+  // not in a dot-folder under the home directory.
+  const sharedDataDirectory = app.getPath('userData');
   require('node:fs').mkdirSync(sharedDataDirectory, {recursive:true});
-  app.setPath('userData', sharedDataDirectory);
   const locked = app.requestSingleInstanceLock();
   let window, engine, bridge, tray, quitting = false;
   const progressWindows = new Map();
@@ -144,6 +108,14 @@ if (process.argv.includes('--native-host')) {
       try {
         await fs.copyFile(path.join(app.getPath('appData'), 'ST Download Manager', 'downloads.json'), history, require('node:fs').constants.COPYFILE_EXCL);
       } catch (error) { if (!['ENOENT','EEXIST'].includes(error.code)) throw error; }
+      // One-time migration from the old home-folder location, then M9 recovery.
+      try {
+        await fs.copyFile(path.join(app.getPath('home'), '.ST Download Manager', 'downloads.json'), history, require('node:fs').constants.COPYFILE_EXCL);
+      } catch (error) { if (!['ENOENT','EEXIST'].includes(error.code)) throw error; }
+      let historyRecovery = { recovered: false, reset: false };
+      try { historyRecovery = await recoverDownloadHistory(sharedDataDirectory); }
+      catch (error) { dialog.showErrorBox('Download history could not be read', error.message); }
+      if (historyRecovery.reset) dialog.showErrorBox('Download history was damaged', 'The saved download list was damaged and could not be repaired, so it was quarantined and the app started with an empty list. Your downloaded files were not touched.');
       const { DownloadEngine } = await import('../core/engine.mjs');
       const { startBridge } = await import('../core/bridge.mjs');
       engine = await new DownloadEngine({ dataDirectory: app.getPath('userData'), downloadDirectory: app.getPath('downloads') }).init();
@@ -181,7 +153,7 @@ if (process.argv.includes('--native-host')) {
         const fs = require('node:fs/promises');
         await fs.writeFile(path.join(integrationRoot, 'integration', 'native-host.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${app.getPath('exe').replaceAll('%', '%%')}" "%~dp0native-host.cjs"\r\n`);
       }
-      let connectedBrowsers = [], connectionError = '';
+      let connectedBrowsers = [], connectionError = '', integrationDialogOpen = false;
       await require('./browser-registration.cjs').prepareNativeHost(integrationRoot, app.getPath('exe'));
       // Keep the browser intent in the launch configuration as well as the
       // connector. This lets an upgraded desktop repair an older connector
@@ -192,16 +164,45 @@ if (process.argv.includes('--native-host')) {
         catch (error) { connectionError = error.message; }
       };
       await connectBrowsers();
-      const browserScan = setInterval(connectBrowsers, 15000);
+      // H10: only poll installed browsers while the integration dialog is open;
+      // the renderer reports that state via downloader:integrationActive.
+      const browserScan = setInterval(() => { if (integrationDialogOpen) connectBrowsers(); }, 15000);
       browserScan.unref();
       const integration = async () => { await connectBrowsers(); return integrationInfo(); };
       const integrationInfo = () => ({ port: bridge?.port || null, connectedBrowsers, connectionError, extensionPath: path.join(integrationRoot, 'extension'), integrationPath: path.join(integrationRoot, 'integration'), packaged: app.isPackaged, executable: app.getPath('exe') });
-      const snapshot = () => ({ ...engine.snapshot(), integration: integrationInfo() });
+      const snapshot = () => ({ ...engine.snapshot(), version: app.getVersion(), integration: integrationInfo() });
+      // C1+C2: one updater only — desktop/updater.cjs. electron-updater is not
+      // installed, so the safe hand-rolled controller is the live path; if the
+      // package is ever added, the electron-updater adapter takes over.
+      let updateController;
+      try {
+        const { autoUpdater } = require('electron-updater');
+        const { createUpdateController } = require('./updater.cjs');
+        updateController = createUpdateController({ autoUpdater, app, dialog, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); }, installUpdate: async () => autoUpdater.quitAndInstall() });
+      } catch {
+        const { createSafeUpdateController } = require('./updater.cjs');
+        updateController = createSafeUpdateController({ app, dialog, shell, spawn: require('node:child_process').spawn, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); } });
+      }
+      const { powerSaveBlocker } = require('electron');
+      let activeSleepBlockerId = null;
+      // C3: accept a bare path string or { filePath }; the resolved file must
+      // belong to a download in this app or sit inside its download folder.
+      const resolveDownloadFile = data => {
+        const filePath = typeof data === 'string' ? data : data?.filePath;
+        if (typeof filePath !== 'string' || !filePath) throw new Error('Choose a downloaded file first.');
+        const resolved = path.resolve(filePath);
+        const roots = [engine.settings.defaultDirectory, app.getPath('downloads')].filter(Boolean).map(p => path.resolve(p));
+        const known = engine.downloads.some(d => (d.path && path.resolve(d.path) === resolved) || (d.directory && path.resolve(d.directory) === path.dirname(resolved)));
+        const inside = roots.some(root => resolved === root || resolved.startsWith(root + path.sep));
+        if (!known && !inside) throw new Error('That file is outside the download folder.');
+        if (!nodeFs.existsSync(resolved) || !nodeFs.statSync(resolved).isFile()) throw new Error('File not found on disk.');
+        return resolved;
+      };
       const handlers = {
         snapshot,
         openProgress: async ({id}) => {
           const d=engine.downloads.find(d=>d.id===id); if(!d)throw new Error('Download not found.');
-          if(progressWindows.has(id)){showProgress(progressWindows.get(id));return;}
+          if(progressWindows.has(id)){showProgress(progressWindows.get(id), { focus: false });return;}
           const progress=new BrowserWindow({width:580,height:500,minWidth:540,minHeight:460,title:d.filename,icon:appIconPath,backgroundColor:'#f0f0f0',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
           progress.setMenu(null);progressWindows.set(id,progress);progressWindowSizes.set(progress,{expanded:{width:580,height:500}});
           if(d.status==='complete'){progress.setMinimumSize(470,270);progress.setSize(480,280);progress.setTitle('Download complete');}
@@ -209,90 +210,17 @@ if (process.argv.includes('--native-host')) {
           progress.webContents.setWindowOpenHandler(()=>({action:'deny'}));
           progress.webContents.on('will-navigate',event=>event.preventDefault());
           await progress.loadFile(path.join(root,'renderer','index.html'),{query:{progress:id}});
-          showProgress(progress);
+          showProgress(progress, { focus: true });
         },
-        checkForUpdates: async () => {
-        const https = require('https');
-        const pkg = require('./package.json');
-        const currentVersion = 'v' + (pkg.version || '0.1.4').replace(/^v/, '');
-
-        return new Promise((resolve) => {
-          const req = https.get('https://api.github.com/repos/thisisriyad688007/ST-Download-Manager/releases/latest', {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ST-Download-Manager',
-              'Accept': 'application/vnd.github.v3+json'
-            }
-          }, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-              try {
-                const release = JSON.parse(data);
-                const latestTag = release.tag_name || currentVersion;
-                const cleanLatest = latestTag.replace(/^v/, '').trim();
-                const cleanCurrent = currentVersion.replace(/^v/, '').trim();
-                const hasUpdate = cleanLatest !== cleanCurrent;
-
-                // লেটেস্ট ভার্সনের নামের সাথে মিল রেখে সঠিক exe বের করা
-                let exeAsset = release.assets?.find(a => a.name.includes(cleanLatest) && a.name.toLowerCase().endsWith('.exe'));
-                if (!exeAsset) {
-                  exeAsset = release.assets?.find(a => a.name.toLowerCase().endsWith('.exe'));
-                }
-                const downloadUrl = exeAsset ? exeAsset.browser_download_url : (release.html_url || 'https://github.com/thisisriyad688007/ST-Download-Manager/releases');
-                const assetName = exeAsset ? exeAsset.name : `ST.Download.Manager.${latestTag}.exe`;
-
-                resolve({
-                  hasUpdate,
-                  latest: latestTag,
-                  current: currentVersion,
-                  downloadUrl,
-                  fileName: assetName
-                });
-              } catch (e) {
-                resolve({ hasUpdate: false, current: currentVersion });
-              }
-            });
-          });
-
-          req.on('error', () => resolve({ hasUpdate: false, current: currentVersion }));
-          req.setTimeout(8000, () => { req.destroy(); resolve({ hasUpdate: false, current: currentVersion }); });
-        });
-      },
-      installUpdateNow: async ({ downloadUrl, fileName }) => {
-        const { app, shell } = require('electron');
-        const https = require('https');
-        const http = require('http');
-        const fs = require('fs');
-        const path = require('path');
-        const tempPath = path.join(app.getPath('temp'), fileName || 'ST-Download-Manager-Update.exe');
-
-        return new Promise((resolve, reject) => {
-          function fetchDownload(targetUrl) {
-            const client = targetUrl.startsWith('https') ? https : http;
-            client.get(targetUrl, {
-              headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ST-Download-Manager' }
-            }, (res) => {
-              if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return fetchDownload(res.headers.location);
-              }
-              if (res.statusCode !== 200) {
-                return reject(new Error('Download failed with status ' + res.statusCode));
-              }
-              const fileStream = fs.createWriteStream(tempPath);
-              res.pipe(fileStream);
-              fileStream.on('finish', () => {
-                fileStream.close(() => {
-                  shell.openPath(tempPath);
-                  setTimeout(() => app.quit(), 1500);
-                  resolve(true);
-                });
-              });
-              fileStream.on('error', reject);
-            }).on('error', reject);
-          }
-          fetchDownload(downloadUrl);
-        });
-      },
+        // C1+C2+H7: returns a structured result; the renderer renders the
+        // three states distinctly (update / up to date / could-not-check).
+        checkForUpdates: async () => updateController.check({ manual: true }),
+        installUpdateNow: async ({ downloadUrl, fileName } = {}) => updateController.installUpdate({ downloadUrl, fileName }),
+        integrationActive: async ({ open } = {}) => {
+          integrationDialogOpen = open === true;
+          if (integrationDialogOpen) { try { await connectBrowsers(); } catch (error) { connectionError = error.message; } }
+          return { open: integrationDialogOpen };
+        },
       add: data => engine.add(data),
         review: data => engine.reviewDownload(data),
         action: async ({ id, action }) => {
@@ -303,32 +231,60 @@ if (process.argv.includes('--native-host')) {
             // Opening a potentially executable file always requires an explicit user action.
             const result = await shell.openPath(d.path); if (result) throw new Error(result);
           } else if (action === 'openWith') {
+            if (process.platform !== 'win32') throw new Error('“Open with” is only available on Windows.');
             if (d.status !== 'complete' || !d.path) throw new Error('This download has not finished.');
             await new Promise((resolve,reject)=>require('node:child_process').execFile(path.join(process.env.SystemRoot||'C:\\Windows','System32','OpenWith.exe'),[d.path],{windowsHide:true},error=>error?reject(error):resolve()));
           } else if (action === 'reveal') { if (d.path) shell.showItemInFolder(d.path); else await shell.openPath(d.directory); }
           else return engine.action(id, action);
 
-      if (name === "openFile") return data ? shell.openPath(data) : false;
-      
-      if (name === "computeHash") {
-        const crypto = require("crypto");
-        const fs = require("fs");
-        const { filePath, algorithm } = data || {};
-        if (!filePath || !fs.existsSync(filePath)) throw new Error("File not found on disk");
-        return new Promise((resolve, reject) => {
-          const hash = crypto.createHash(algorithm || "sha256");
-          const stream = fs.createReadStream(filePath);
-          stream.on("data", chunk => hash.update(chunk));
-          stream.on("end", () => resolve(hash.digest("hex")));
-          stream.on("error", reject);
-        });
-      }
-
-      if (name === "revealFile") {
-        if (data) shell.showItemInFolder(data);
-        return true;
-      }
-
+        },
+        // C3: open / reveal / checksum. The file must be a real download of this
+        // app (or inside its download folder) — never an arbitrary path.
+        openFile: async data => { const resolved = resolveDownloadFile(data); const error = await shell.openPath(resolved); if (error) throw new Error(error); return true; },
+        revealFile: async data => { const resolved = resolveDownloadFile(data); shell.showItemInFolder(resolved); return true; },
+        computeHash: async data => {
+          const filePath = typeof data === 'string' ? data : data?.filePath;
+          const algorithm = typeof data === 'object' && data ? data.algorithm : undefined;
+          if (!HASH_ALGORITHMS.has(algorithm || 'sha256')) throw new Error('Choose sha256, sha1, or md5.');
+          const resolved = resolveDownloadFile(filePath);
+          return new Promise((resolve, reject) => {
+            const hash = nodeCrypto.createHash(algorithm || 'sha256');
+            const stream = nodeFs.createReadStream(resolved);
+            stream.on('data', chunk => hash.update(chunk));
+            stream.on('end', () => resolve(hash.digest('hex')));
+            stream.on('error', reject);
+          });
+        },
+        // H4: yt-dlp lookups, sender-checked by the ipcMain loop below.
+        fetchResolutions: async videoUrl => {
+          const url = validateVideoUrl(videoUrl);
+          const data = await runYtDlpJson(ytDlpExecutable(app), ['--dump-single-json', '--no-playlist', url], { timeoutMs: 30000 });
+          const formats = [{ id: 'bestaudio/best', label: 'Audio Only (MP3/M4A)', isAudio: true }];
+          const seen = new Set();
+          for (const f of data.formats || []) {
+            const h = f.height || 0;
+            if (h >= 144 && !seen.has(h)) { seen.add(h); formats.push({ id: `bestvideo[height<=${h}]+bestaudio/best`, label: `${h}p HD Video`, isAudio: false }); }
+          }
+          return { ok: true, title: data.title, formats };
+        },
+        fetchPlaylist: async playlistUrl => {
+          const url = validateVideoUrl(playlistUrl);
+          const data = await runYtDlpJson(ytDlpExecutable(app), ['--flat-playlist', '--dump-single-json', url], { timeoutMs: 60000 });
+          const items = [];
+          (data.entries || []).forEach((e, idx) => {
+            if (e && (e.url || e.id)) {
+              const vUrl = e.url ? (e.url.startsWith('http') ? e.url : `https://www.youtube.com/watch?v=${e.url}`) : (`https://www.youtube.com/watch?v=${e.id}`);
+              items.push({ index: idx + 1, title: e.title || (`Video #${idx + 1}`), url: vUrl });
+            }
+          });
+          return { ok: true, title: data.title || 'YouTube Playlist', items };
+        },
+        // H8: prevent-sleep, wired from the Options dialog via preload.
+        powerManagement: data => {
+          const preventSleep = typeof data === 'object' && data ? data.preventSleep : undefined;
+          if (preventSleep && activeSleepBlockerId === null) { activeSleepBlockerId = powerSaveBlocker.start('prevent-app-suspension'); return { active: true }; }
+          if (!preventSleep && activeSleepBlockerId !== null) { powerSaveBlocker.stop(activeSleepBlockerId); activeSleepBlockerId = null; return { active: false }; }
+          return { active: activeSleepBlockerId !== null };
         },
         settings: data => engine.updateSettings(data),
         chooseDirectory: async (_data, senderWindow) => {
@@ -368,7 +324,7 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
         if (!window.isDestroyed()) window.webContents.send('downloader:command', 'dismissBrowserIntegration');
       };
       Menu.setApplicationMenu(Menu.buildFromTemplate([
-        { label: 'Tasks', submenu: [ { label: 'Add new download…', accelerator: 'CmdOrCtrl+N', click: command('add') }, { label: 'Add batch download…', click: command('add') }, { label: 'Add batch download from clipboard', click: command('paste') }, { type: 'separator' },
+        { label: 'Tasks', submenu: [ { label: 'Add new download…', accelerator: 'CmdOrCtrl+N', click: command('add') }, { label: 'Add batch download from clipboard', click: command('paste') }, { type: 'separator' },
           { label: 'Export', submenu: [{ label: 'To text file…', click: async () => {
             const result = await dialog.showSaveDialog(window, { defaultPath: 'downloads.txt', filters: [{ name: 'URL list', extensions: ['txt'] }] });
             if (result.canceled) return;
@@ -387,7 +343,7 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
           } }] },
           { type: 'separator' }, { label: 'Exit', click: () => app.quit() } ] },
         { label: 'File', submenu: [ { label: 'Download properties…', click: command('details') }, { label: 'Remove selected', accelerator: 'Delete', click: command('remove') }, { label: 'Remove completed downloads', click: command('removeCompleted') } ] },
-        { label: 'Downloads', submenu: [ { label: 'Pause all', click: command('pauseAll') }, { label: 'Stop all', click: command('pauseAll') }, { type: 'separator' }, { label: 'Delete all completed', click: command('removeCompleted') }, { type: 'separator' }, { label: 'Find', accelerator: 'CmdOrCtrl+F', click: command('find') }, { type: 'separator' }, { label: 'Scheduler…', click: command('scheduler') }, { label: 'Start queue', click: command('resumeAll') }, { label: 'Stop queue', click: command('pauseAll') }, { label: 'Speed limiter…', click: command('settings') }, { type: 'separator' }, { label: 'Options…', click: command('settings') } ] },
+        { label: 'Downloads', submenu: [ { label: 'Pause all', click: command('pauseAll') }, { label: 'Stop all', click: command('stopAll') }, { type: 'separator' }, { label: 'Delete all completed', click: command('removeCompleted') }, { type: 'separator' }, { label: 'Find', accelerator: 'CmdOrCtrl+F', click: command('find') }, { type: 'separator' }, { label: 'Scheduler…', click: command('scheduler') }, { label: 'Start queue', click: command('resumeAll') }, { label: 'Stop queue', click: command('pauseAll') }, { label: 'Speed limiter…', click: command('settings') }, { type: 'separator' }, { label: 'Options…', click: command('settings') } ] },
         { label: 'View', submenu: [ { label: 'All downloads', click: command('all') }, { role: 'togglefullscreen' }, { type: 'separator' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'resetZoom' } ] },
                     { label: "Help", submenu: [
           { label: "Check for updates…", click: command("checkUpdates") },
@@ -406,6 +362,8 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
           }
         }
       };
+
+      updateController.start?.();
 
       engine.on('change', () => {
         broadcastSnapshot();
@@ -441,188 +399,3 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
   }
 }
 
-
-// --- Auto Categorizer & YouTube Quality Handler ---
-const { spawn: ytSpawn } = require('child_process');
-const nodePath = require('path');
-const { app: stApp, ipcMain: stIpc } = require('electron');
-
-function getCategoryForFilename(name) {
-  const ext = (nodePath.extname(name || '') || '').toLowerCase();
-  if (['.mp4', '.mkv', '.webm', '.flv', '.avi', '.mov'].includes(ext)) return 'Video';
-  if (['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg'].includes(ext)) return 'Music';
-  if (['.zip', '.rar', '.7z', '.tar', '.gz', '.iso'].includes(ext)) return 'Compressed';
-  if (['.pdf', '.docx', '.doc', '.xlsx', '.pptx', '.txt'].includes(ext)) return 'Documents';
-  if (['.exe', '.msi', '.apk', '.dmg', '.deb'].includes(ext)) return 'Programs';
-  return 'Other';
-}
-
-if (typeof stIpc !== 'undefined') {
-  stIpc.handle('get-file-category', (event, name) => {
-    return getCategoryForFilename(name);
-  });
-
-  stIpc.handle('fetch-video-resolutions', async (event, videoUrl) => {
-    return new Promise((resolve, reject) => {
-      const isPackaged = stApp.isPackaged;
-      const basePath = isPackaged 
-        ? nodePath.join(process.resourcesPath, 'tools') 
-        : nodePath.join(__dirname, '..', 'tools');
-      const ytdlp = nodePath.join(basePath, 'yt-dlp.exe');
-
-      const proc = ytSpawn(ytdlp, ['--dump-single-json', '--no-playlist', videoUrl]);
-      let stdoutData = '';
-      let stderrData = '';
-
-      proc.stdout.on('data', (d) => { stdoutData += d.toString(); });
-      proc.stderr.on('data', (d) => { stderrData += d.toString(); });
-
-      proc.on('close', (exitCode) => {
-        if (exitCode === 0) {
-          try {
-            const info = JSON.parse(stdoutData);
-            const formats = [];
-            formats.push({ format_id: 'bestaudio/best', label: 'Audio Only (MP3/M4A)', isAudio: true });
-            
-            const seen = new Set();
-            (info.formats || []).forEach(f => {
-              const h = f.height || 0;
-              if (h >= 144 && !seen.has(h)) {
-                seen.add(h);
-                formats.push({
-                  format_id: 'bestvideo[height<=' + h + ']+bestaudio/best',
-                  label: h + 'p HD Video',
-                  isAudio: false
-                });
-              }
-            });
-            resolve({ title: info.title, formats: formats });
-          } catch (e) {
-            reject(e);
-          }
-        } else {
-          reject(new Error(stderrData || 'Failed to fetch video formats'));
-        }
-      });
-    });
-  });
-}
-
-
-// --- Downloader Fetch Resolutions Bridge ---
-const { ipcMain: coreIpc } = require('electron');
-const { spawn: coreSpawn } = require('child_process');
-const corePath = require('path');
-
-coreIpc.handle('downloader:fetchResolutions', async (event, videoUrl) => {
-  return new Promise((resolve) => {
-    try {
-      const isPackaged = require('electron').app.isPackaged;
-      const basePath = isPackaged 
-        ? corePath.join(process.resourcesPath, 'tools') 
-        : corePath.join(__dirname, '..', 'tools');
-      const ytdlp = corePath.join(basePath, 'yt-dlp.exe');
-
-      const proc = coreSpawn(ytdlp, ['--dump-single-json', '--no-playlist', videoUrl]);
-      let stdoutData = '';
-      
-      proc.stdout.on('data', (d) => { stdoutData += d.toString(); });
-      proc.on('close', (code) => {
-        if (code === 0) {
-          try {
-            const data = JSON.parse(stdoutData);
-            const formats = [];
-            formats.push({ id: 'bestaudio/best', label: 'Audio Only (MP3/M4A)', isAudio: true });
-            const seen = new Set();
-            (data.formats || []).forEach(f => {
-              const h = f.height || 0;
-              if (h >= 144 && !seen.has(h)) {
-                seen.add(h);
-                formats.push({
-                  id: 'bestvideo[height<=' + h + ']+bestaudio/best',
-                  label: h + 'p HD Video',
-                  isAudio: false
-                });
-              }
-            });
-            resolve({ ok: true, title: data.title, formats: formats });
-          } catch(e) { resolve({ ok: false }); }
-        } else { resolve({ ok: false }); }
-      });
-      proc.on('error', () => resolve({ ok: false }));
-    } catch(err) { resolve({ ok: false }); }
-  });
-});
-
-
-// --- Downloader Fetch Playlist Items Bridge ---
-if (typeof coreIpc !== 'undefined') {
-  coreIpc.handle('downloader:fetchPlaylist', async (event, playlistUrl) => {
-    return new Promise((resolve) => {
-      try {
-        const isPackaged = require('electron').app.isPackaged;
-        const basePath = isPackaged 
-          ? corePath.join(process.resourcesPath, 'tools') 
-          : corePath.join(__dirname, '..', 'tools');
-        const ytdlp = corePath.join(basePath, 'yt-dlp.exe');
-
-        const proc = coreSpawn(ytdlp, ['--flat-playlist', '--dump-single-json', playlistUrl]);
-        let stdoutData = '';
-
-        proc.stdout.on('data', (d) => { stdoutData += d.toString(); });
-        proc.on('close', (code) => {
-          if (code === 0) {
-            try {
-              const data = JSON.parse(stdoutData);
-              const items = [];
-              (data.entries || []).forEach((e, idx) => {
-                if (e && (e.url || e.id)) {
-                  const vUrl = e.url ? (e.url.startsWith('http') ? e.url : 'https://www.youtube.com/watch?v=' + e.url) : ('https://www.youtube.com/watch?v=' + e.id);
-                  items.push({
-                    index: idx + 1,
-                    title: e.title || ('Video #' + (idx + 1)),
-                    url: vUrl
-                  });
-                }
-              });
-              resolve({ ok: true, title: data.title || 'YouTube Playlist', items: items });
-            } catch(err) { resolve({ ok: false }); }
-          } else { resolve({ ok: false }); }
-        });
-        proc.on('error', () => resolve({ ok: false }));
-      } catch(err) { resolve({ ok: false }); }
-    });
-  });
-}
-
-
-// --- Power Save Blocker Bridge ---
-const { powerSaveBlocker } = require('electron');
-let activeSleepBlockerId = null;
-
-if (typeof coreIpc !== 'undefined') {
-  coreIpc.handle('downloader:powerManagement', (event, { preventSleep }) => {
-    if (preventSleep && activeSleepBlockerId === null) {
-      activeSleepBlockerId = powerSaveBlocker.start('prevent-app-suspension');
-      return { active: true };
-    } else if (!preventSleep && activeSleepBlockerId !== null) {
-      powerSaveBlocker.stop(activeSleepBlockerId);
-      activeSleepBlockerId = null;
-      return { active: false };
-    }
-    return { active: activeSleepBlockerId !== null };
-  });
-}
-
-
-// --- Social Media & Audio Extraction Flags ---
-function getEnhancedYtDlpArgs(url, isAudioOnly, wantSubtitles) {
-  const args = ['--no-check-certificates', '--no-warnings', '--prefer-free-formats'];
-  if (isAudioOnly) {
-    args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
-  }
-  if (wantSubtitles) {
-    args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'all,-live_chat');
-  }
-  return args;
-}
