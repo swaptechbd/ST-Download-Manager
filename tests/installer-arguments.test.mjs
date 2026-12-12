@@ -19,7 +19,7 @@ test('installer launch reads real child results and preserves spaced owner paths
     if (await fs.access(candidate).then(()=>true,()=>false)) { compiler=candidate; break; }
   }
   if (!compiler) {
-    assert.notEqual(process.env.AWESOME_REQUIRE_NSIS,'1','packaging must provide the NSIS compiler for this regression');
+    assert.notEqual(process.env.ST_REQUIRE_NSIS,'1','packaging must provide the NSIS compiler for this regression');
     t.skip('Requires the NSIS compiler downloaded by npm run dist; run again after packaging.'); return;
   }
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(),'awesome-installer-arguments-'));

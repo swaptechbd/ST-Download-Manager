@@ -42,6 +42,10 @@ jobs:
       - run: npm run dist
       - name: Verify packaged browser integration end to end
         run: node scripts/verify-windows-integration.cjs release/win-unpacked/resources/browser
+      - name: Installer launch regression (NSIS now available)
+        env:
+          ST_REQUIRE_NSIS: '1'
+        run: node --test tests/installer-arguments.test.mjs
       - run: npm run dist:portable
       - name: Create SHA-256 file
         shell: powershell
