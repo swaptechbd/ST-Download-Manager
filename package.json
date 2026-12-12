@@ -1,6 +1,6 @@
 {
   "name": "st-download-manager",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "A Windows download manager with segmented transfers and browser video capture",
   "main": "desktop/main.cjs",
   "private": true,

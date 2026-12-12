@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ST Download Manager Integration",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Send links and detected direct video downloads to ST Download Manager for Windows.",
   "permissions": [
     "nativeMessaging",

@@ -10,7 +10,7 @@ without sharing session tokens or signed media links.
 ## Just want to use it?
 
 Download **ST.Download.Manager-Setup.exe** from the project's
-[Windows installer (v0.1.8)](https://github.com/swaptechbd/ST-Download-Manager/releases/download/v0.1.8/ST.Download.Manager-Setup.exe),
+[Windows installer (v0.1.9)](https://github.com/swaptechbd/ST-Download-Manager/releases/download/v0.1.9/ST.Download.Manager-Setup.exe),
 then see the [installation and usage guide](docs/INSTALL.md). It is a normal
 Windows installer with Start-menu and
 desktop shortcuts. No GitHub account, Node.js, or developer tools are needed for

@@ -40,11 +40,11 @@ document.querySelector('#selected').onclick=async()=> {
   for (const item of selected) { try { await download(item); added++; } catch(e) { status.textContent=`Added ${added}/${selected.length}. ${friendlyError(e.message)}`; return; } }
   status.textContent=`Added ${added} downloads.`;
 };
-document.querySelector('#intercept').onchange=event=>api.storage.local.set({interceptDownloads:event.target.checked});
+document.querySelector('#intercept').onchange=event=>api.storage.local.set({interceptDownloads:event.target.checked,interceptDownloadsUserSet:true});
 (async()=> {
   [tab]=await api.tabs.query({active:true,currentWindow:true});
-  const settings=await api.storage.local.get(['interceptDownloads','lastError']);
-  document.querySelector('#intercept').checked=!!settings.interceptDownloads;
+  const settings=await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet','lastError']);
+  document.querySelector('#intercept').checked=settings.interceptDownloadsUserSet?!!settings.interceptDownloads:true;
   status.textContent=settings.lastError || '';
   await api.storage.local.remove('lastError');
   await refresh();

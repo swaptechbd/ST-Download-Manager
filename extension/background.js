@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.8';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.9';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
@@ -279,13 +279,23 @@ api.tabs.onUpdated.addListener((tabId, change) => { if (change.status === 'loadi
   // L12: the OK/! badge belongs to the old page — clear it when navigation starts.
   api.action.setBadgeText?.({tabId, text: ''})?.catch?.(()=>{});
   updateCache(map => { delete map[tabId]; }).catch(() => {});} });
-api.runtime.onStartup?.addListener(() => { checkDesktopVersion(); });
+// Browser downloads are caught by default (IDM-style): a download manager
+// that silently lets the browser download is broken from the user's seat.
+// Older builds auto-wrote intercept off on install, so a stored
+// false alone does not mean the user chose off — only the popup toggle sets
+// interceptDownloadsUserSet. Migration: not user-set -> intercept ON.
+async function ensureInterceptDefault() {
+  try {
+    const current=await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet']);
+    if(!current.interceptDownloadsUserSet && current.interceptDownloads!==true)await api.storage.local.set({interceptDownloads:true});
+  } catch {}
+}
+ensureInterceptDefault();
+api.runtime.onStartup?.addListener(() => { checkDesktopVersion(); ensureInterceptDefault(); });
 api.runtime.onInstalled.addListener(async () => {
   checkDesktopVersion();
   try {
-    const current=await api.storage.local.get('interceptDownloads');
-    // M16: the popup says interception is off by default — install that way.
-    if(current.interceptDownloads===undefined)await api.storage.local.set({interceptDownloads:false});
+    await ensureInterceptDefault();
     await api.contextMenus.removeAll();
     api.contextMenus.create({id: 'awesome-link', title: 'Download with ST Download Manager', contexts: ['link', 'video', 'audio']});
     api.contextMenus.create({id: 'awesome-page', title: 'Find downloadable links on this page', contexts: ['page']});
@@ -402,13 +412,22 @@ api.downloads.onCreated.addListener(async item => {
   const url=item.finalUrl||item.url;
   let paused=false,accepted=false;
   try {
-    const {interceptDownloads = false} = await api.storage.local.get('interceptDownloads');
-    if (!interceptDownloads || !httpUrl(url) || item.state==='complete') return;
+    const settings = await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet']);
+    // Default ON unless the user explicitly toggled it off in the popup;
+    // a legacy auto-written false (no userSet flag) still intercepts.
+    const interceptDownloads = settings.interceptDownloadsUserSet ? settings.interceptDownloads===true : true;
+    if (!interceptDownloads || !httpUrl(url) || item.state==='complete' || item.state==='interrupted' || item.byExtensionId===api.runtime.id) return;
     // This URL is now known to be downloadable, so its captured headers may
     // be retained for the handoff (H12).
     promoteHeaders(item.tabId, url);
     // IDM's observed ownership model: pause during handoff, resume on failure.
-    await api.downloads.pause(item.id); paused=true;
+    try { await api.downloads.pause(item.id); paused=true; }
+    catch {
+      // Pause can fail if the download already finished; only hand off a
+      // download that is still running, otherwise the file would duplicate.
+      const current = await api.downloads.search?.({id:item.id}).catch(() => []) || [];
+      if (current[0]?.state==='complete') return;
+    }
     await sharedHandoff(url,item);accepted=true;
     await api.downloads.cancel(item.id);
   } catch (e) {

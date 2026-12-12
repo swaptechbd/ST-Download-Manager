@@ -46,6 +46,11 @@ async function main() {
   check(manifest.version === pkg.version, `packaged extension version ${manifest.version} == package ${pkg.version}`);
   const firefoxManifest = JSON.parse(await fs.readFile(path.join(browserRoot, 'extension', 'manifest.firefox.json'), 'utf8'));
   check(firefoxManifest.name === manifest.name && firefoxManifest.version === pkg.version, 'packaged Firefox manifest name/version match');
+  const background = await fs.readFile(path.join(browserRoot, 'extension', 'background.js'), 'utf8');
+  check(background.includes('ensureInterceptDefault') && background.includes('interceptDownloads:true') && !background.includes('interceptDownloads:false'),
+    'packaged extension catches browser downloads by default (intercept on)');
+  const popup = await fs.readFile(path.join(browserRoot, 'extension', 'popup.html'), 'utf8');
+  check(popup.includes('On by default'), 'packaged extension popup says intercept is on by default');
 
   const cs = await fs.readFile(path.join(browserRoot, 'integration', 'NativeHostLauncher.cs'));
   check(!cs.includes(0x0d), 'packaged NativeHostLauncher.cs is LF (no CR bytes)');

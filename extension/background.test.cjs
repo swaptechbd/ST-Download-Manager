@@ -3,13 +3,13 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0.1.8',desktopVersion}={}) {
+function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0.1.9',desktopVersion,nativeError}={}) {
   const events={},specs={},nativeRequests=[],downloadCalls=[],badgeCalls=[],reloadCalls=[];
   const clock={now:Date.now()};
   const event=name=>({addListener(fn,filter,spec){events[name]=fn;specs[name]=spec;}});
   const data=structuredClone(initialData),downloads=new Map();
-  const storage={async get(key){return structuredClone({[key]:data[key]});},async set(value){Object.assign(data,structuredClone(value));},async remove(key){delete data[key];}};
-  const browser={runtime:{id:'extension-id',getManifest:()=>({version:extensionVersion}),onMessage:event('message'),onInstalled:event('installed'),onStartup:event('startup'),reload(){reloadCalls.push(true);},async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));if(payload.action==='formats'&&nativeFormats!==undefined)return structuredClone(nativeFormats);return desktopVersion?{ok:true,desktopVersion}:{ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{async setBadgeText(opts){badgeCalls.push(opts);}}};
+  const storage={async get(key){if(Array.isArray(key))return structuredClone(Object.fromEntries(key.map(k=>[k,data[k]])));return structuredClone({[key]:data[key]});},async set(value){Object.assign(data,structuredClone(value));},async remove(key){delete data[key];}};
+  const browser={runtime:{id:'extension-id',getManifest:()=>({version:extensionVersion}),onMessage:event('message'),onInstalled:event('installed'),onStartup:event('startup'),reload(){reloadCalls.push(true);},async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));if(nativeError)return {ok:false,error:nativeError};if(payload.action==='formats'&&nativeFormats!==undefined)return structuredClone(nativeFormats);return desktopVersion?{ok:true,desktopVersion}:{ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{async setBadgeText(opts){badgeCalls.push(opts);}}};
   Object.assign(browser.downloads,{
     async pause(id){downloadCalls.push(['pause',id]);downloads.get(id).state='paused';},
     async resume(id){downloadCalls.push(['resume',id]);downloads.get(id).state='in_progress';},
@@ -23,7 +23,7 @@ test('video selection forwards explicit one-click download intent and the extens
   const h=harness(),sender={id:'extension-id',tab:{id:3}};
   await h.request({action:'download',item:{url:'https://example.com/video.mp4',startNow:true}},sender);
   assert.equal(h.nativeRequests[0].startNow,true);
-  assert.equal(h.nativeRequests[0].extensionVersion,'0.1.8');
+  assert.equal(h.nativeRequests[0].extensionVersion,'0.1.9');
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},sender);
   assert.equal(h.nativeRequests[1].startNow,false);
 });
@@ -92,10 +92,65 @@ test('SABR choices are hidden until the browser captures a usable session',async
  await h.request({action:'playerResponse',data:{videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl:'https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999',ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[{itag:137,mimeType:'video/mp4',height:1080,qualityLabel:'1080p',bitrate:3000000},{itag:140,mimeType:'audio/mp4',bitrate:128000}]}},sender);
  const result=await h.request({action:'listForFrame'},sender);assert.equal(result.items.length,0);assert.match(result.notice,/captured/i);
 });
-test('fresh installs leave browser download handoff off by default',async()=>{
+test('fresh installs catch browser downloads by default',async()=>{
  const h=harness();
  await h.events.installed();
+ assert.equal(h.data.interceptDownloads,true);
+});
+test('legacy auto-written intercept false migrates to on',async()=>{
+ // Older builds wrote false on install without the user choosing it.
+ const h=harness({initialData:{interceptDownloads:false}});
+ await h.events.installed();
+ assert.equal(h.data.interceptDownloads,true);
+ // Even before migration storage settles, a download is still caught.
+ const item=h.createDownload({id:11,url:'https://example.com/movie.mkv',filename:'C:\\Downloads\\movie.mkv'});
+ await h.events.download(item);
+ assert.equal(h.nativeRequests.filter(r=>r.action==='download').length,1);
+ assert.deepEqual(h.downloadCalls,[['pause',11],['cancel',11]]);
+});
+test('explicit user opt-out stays off and downloads stay in the browser',async()=>{
+ const h=harness({initialData:{interceptDownloads:false,interceptDownloadsUserSet:true}});
+ await h.events.installed();
  assert.equal(h.data.interceptDownloads,false);
+ const item=h.createDownload({id:12,url:'https://example.com/movie.mkv'});
+ await h.events.download(item);
+ assert.equal(h.nativeRequests.filter(r=>r.action==='download').length,0);
+ assert.deepEqual(h.downloadCalls,[]);
+ assert.ok(h.download(12));
+});
+test('intercepted large download hands off finalUrl, filename and referrer, then cancels',async()=>{
+ const h=harness();
+ const item=h.createDownload({id:13,tabId:-1,url:'https://example.com/get?id=1',finalUrl:'https://cdn.example.com/Bouma.2026.1080p.mkv?token=x',filename:'C:\\Users\\me\\Downloads\\Bouma.2026.1080p.mkv',referrer:'https://example.com/movie-page'});
+ await h.events.download(item);
+ assert.equal(h.nativeRequests.length,1);
+ assert.equal(h.nativeRequests[0].url,'https://cdn.example.com/Bouma.2026.1080p.mkv?token=x');
+ assert.equal(h.nativeRequests[0].filename,'Bouma.2026.1080p.mkv');
+ assert.equal(h.nativeRequests[0].referer,'https://example.com/movie-page');
+ assert.deepEqual(h.downloadCalls,[['pause',13],['cancel',13]]);
+ assert.equal(h.download(13),undefined);
+});
+test('desktop rejection resumes the browser download instead of canceling',async()=>{
+ const h=harness({nativeError:'Desktop rejected download.'});
+ const item=h.createDownload({id:14,url:'https://example.com/movie.mkv',filename:'C:\\Downloads\\movie.mkv'});
+ await h.events.download(item);
+ assert.equal(h.nativeRequests.length,1);
+ assert.deepEqual(h.downloadCalls,[['pause',14],['resume',14]]);
+ assert.ok(h.download(14));
+ assert.match(h.data.lastError,/Browser download was kept/);
+});
+test('0.1.8 extension auto-updates to 0.1.9 and intercept turns on',async()=>{
+ const old=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.9',initialData:{interceptDownloads:false}});
+ await old.events.startup();
+ await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(old.reloadCalls.length,1);
+ // After reload the new files run with the same storage: migration applies.
+ const updated=harness({extensionVersion:'0.1.9',desktopVersion:'0.1.9',initialData:old.data});
+ await updated.events.installed();
+ assert.equal(updated.data.interceptDownloads,true);
+ const item=updated.createDownload({id:15,url:'https://example.com/movie.mkv',filename:'C:\\Downloads\\movie.mkv'});
+ await updated.events.download(item);
+ assert.equal(updated.nativeRequests.at(-1).extensionVersion,'0.1.9');
+ assert.deepEqual(updated.downloadCalls,[['pause',15],['cancel',15]]);
 });
 test('duplicate browser downloads share one native handoff',async()=>{
  const h=harness();h.data.interceptDownloads=true;
@@ -228,7 +283,7 @@ test('popup YouTube list falls back to the desktop formats list when nothing was
   const h=harness({nativeFormats:{ok:true,items:[{url:'https://www.youtube.com/watch?v=wLdZWyLOJCI',youtubeFormat:'137+140',format:'MP4',quality:'1080p',audioState:'Video + audio',title:'Desktop formats',outputFormat:'mp4'}]}});
   const result=await h.request({action:'listForTab',tabId:9,tabUrl:'https://www.youtube.com/watch?v=wLdZWyLOJCI'},{id:'extension-id'});
   assert.equal(result.items.length,1);assert.equal(result.items[0].quality,'1080p');assert.equal(result.items[0].youtubeFormat,'137+140');
-  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.8');
+  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.9');
 });
 
 test('an invalid separate audio URL warns instead of silently dropping audio',async()=>{
@@ -247,21 +302,21 @@ test('navigation clears the download badge',async()=>{
 });
 
 test('older installed extension reloads itself once when the desktop is newer',async()=>{
-  const h=harness({extensionVersion:'0.1.7',desktopVersion:'0.1.8'});
+  const h=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.9'});
   await h.events.startup();
   // checkDesktopVersion is fire-and-forget from the event; let it settle.
   await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(h.nativeRequests[0].action,'ping');
   assert.equal(h.reloadCalls.length,1);
-  assert.equal(h.data.extensionReloadAttemptedFor,'0.1.8');
-  // Files did not change (still 0.1.7): never reload-loop for the same desktop.
+  assert.equal(h.data.extensionReloadAttemptedFor,'0.1.9');
+  // Files did not change (still 0.1.8): never reload-loop for the same desktop.
   await h.events.startup();
   await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(h.reloadCalls.length,1);
 });
 
 test('same-version extension does not reload',async()=>{
-  const h=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.8',initialData:{extensionReloadAttemptedFor:'0.1.8'}});
+  const h=harness({extensionVersion:'0.1.9',desktopVersion:'0.1.9',initialData:{extensionReloadAttemptedFor:'0.1.9'}});
   await h.events.startup();
   await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(h.reloadCalls.length,0);
@@ -269,7 +324,7 @@ test('same-version extension does not reload',async()=>{
 });
 
 test('a download response from a newer desktop also triggers the one-time reload',async()=>{
-  const h=harness({extensionVersion:'0.1.7',desktopVersion:'0.1.8'});
+  const h=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.9'});
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},{id:'extension-id',tab:{id:3}});
   await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(h.reloadCalls.length,1);

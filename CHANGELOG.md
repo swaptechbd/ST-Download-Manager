@@ -3,6 +3,18 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.9] — 2026-12-12
+
+- **Browser downloads are caught automatically:** interception is now ON by
+  default, like a download manager should be. Older builds silently wrote
+  `interceptDownloads:false` on install, so downloads started in the browser
+  even though the app said "Chrome connected". Existing users who never
+  toggled the popup checkbox are migrated to ON; only an explicit popup
+  opt-out (`interceptDownloadsUserSet`) keeps downloads in the browser.
+  The popup hint and the Browser integration dialog now say this plainly.
+  Handoff is unchanged: pause, desktop accepts, then cancel — and resume
+  in the browser if the desktop rejects.
+
 ## [0.1.8] — 2026-12-12
 
 Hotfix: v0.1.7 would not start on Windows.
