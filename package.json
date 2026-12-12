@@ -1,15 +1,15 @@
 {
   "name": "st-download-manager",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "A Windows download manager with segmented transfers and browser video capture",
   "main": "desktop/main.cjs",
   "private": true,
   "repository": {
     "type": "git",
-    "url": "https://github.com/codewithriyad/ST-Download-Manager.git"
+    "url": "https://github.com/swaptechbd/ST-Download-Manager.git"
   },
   "bugs": {
-    "url": "https://github.com/codewithriyad/ST-Download-Manager/issues"
+    "url": "https://github.com/swaptechbd/ST-Download-Manager/issues"
   },
   "author": "ST Download Manager contributors",
   "license": "MIT",

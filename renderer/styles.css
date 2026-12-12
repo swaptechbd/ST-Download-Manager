@@ -735,6 +735,12 @@ body.progress-window .connections-scroll {
   height: 22px !important;
   padding: 2px 8px !important;
   border-bottom: 1px solid #f1f5f9 !important;
+  background: #ffffff !important;
+  color: #0f172a !important;
+}
+
+.connections-table tbody tr:nth-child(even) td {
+  background: #f8fafc !important;
 }
 
 /* কমপ্লিট ডায়ালগ প্যানেল */
@@ -885,7 +891,7 @@ html[data-theme="dark"] .button.primary { background: #0284c7 !important; color:
 html[data-theme="dark"] .details-content { background: #0f172a !important; border-color: var(--border-subtle) !important; }
 html[data-theme="dark"] .details-content dt { color: var(--text-secondary) !important; }
 html[data-theme="dark"] .details-content dd { color: var(--text-main) !important; }
-html[data-theme="dark"] .connections-table th { background: #16213a !important; }
+html[data-theme="dark"] .connections-table th { background: #16213a !important; color: var(--text-secondary) !important; }
 html[data-theme="dark"] .connections-table td { border-bottom-color: #1e293b !important; }
 html[data-theme="dark"] body.progress-window, html[data-theme="dark"] body.review-window { background: #0f172a !important; }
 html[data-theme="dark"] body.progress-window #details-dialog { background: #0f172a !important; }
@@ -895,3 +901,27 @@ html[data-theme="dark"] .completed-field input { background: #0f172a !important;
 html[data-theme="dark"] #st-playlist-dlg { background: var(--bg-window) !important; border-color: var(--border-strong) !important; }
 html[data-theme="dark"] #st-theme-toggle { background: #1e293b; color: var(--text-main); border: 1px solid var(--border-strong); }
 html[data-theme="dark"] .notification { background: #1e293b; color: var(--text-main); border: 1px solid var(--border-strong); }
+
+/* Contrast audit: every surface that hardcodes a light background above
+   must have a dark counterpart, otherwise near-white dark-theme text
+   (--text-main) lands on white and becomes unreadable. This was the
+   connections table in the progress window: white scroll container,
+   no td background/color override. */
+html[data-theme="dark"] body.progress-window .connections-scroll { background: #0f172a !important; border-color: var(--border-strong) !important; color: var(--text-main) !important; }
+html[data-theme="dark"] .connections-table { background: #0f172a !important; color: var(--text-main) !important; }
+html[data-theme="dark"] .connections-table tbody tr { background: #0f172a !important; }
+html[data-theme="dark"] .connections-table tbody tr:nth-child(even) { background: #16213a !important; }
+html[data-theme="dark"] .connections-table td { background: transparent !important; color: var(--text-main) !important; }
+html[data-theme="dark"] #details-dialog.is-complete .completed-panel { background: var(--bg-window) !important; color: var(--text-main) !important; }
+html[data-theme="dark"] body.progress-window .dialog-body,
+html[data-theme="dark"] body.review-window .dialog-body { background: transparent !important; color: var(--text-main) !important; }
+html[data-theme="dark"] body.review-window #add-dialog .dialog-footer { background: #16213a !important; border-top-color: var(--border-subtle) !important; }
+html[data-theme="dark"] progress { background: #334155 !important; border-color: var(--border-subtle) !important; }
+html[data-theme="dark"] .close-button:hover { background: #450a0a !important; color: var(--danger) !important; }
+html[data-theme="dark"] .tool:hover:not(:disabled) { border-color: #1d4ed8; }
+html[data-theme="dark"] fieldset { border-color: var(--border-strong) !important; }
+html[data-theme="dark"] code { background: #0f172a; color: var(--text-main); }
+html[data-theme="dark"] .connection-caption,
+html[data-theme="dark"] .field-help,
+html[data-theme="dark"] .setup-steps { color: var(--text-secondary) !important; }
+html[data-theme="dark"] .form-error { color: var(--danger) !important; }

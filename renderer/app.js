@@ -337,11 +337,11 @@ function expandWildcards(text) {
   const dlg = document.createElement('dialog');
   dlg.id = 'st-playlist-dlg';
   dlg.style.cssText = `
-    border: 1px solid #cbd5e1;
+    border: 1px solid var(--border-strong);
     border-radius: 12px;
     padding: 0;
-    background: #ffffff;
-    color: #0f172a;
+    background: var(--bg-window);
+    color: var(--text-main);
     width: 620px;
     max-width: 94vw;
     box-shadow: 0 20px 40px rgba(0, 0, 0, 0.25);
@@ -351,32 +351,32 @@ function expandWildcards(text) {
     overflow: hidden;
   `;
   dlg.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 18px;border-bottom:1px solid #e2e8f0;background:#f8fafc;">
-      <span style="font-weight:600;font-size:13.5px;color:#0f172a;">Playlist Video Selector</span>
-      <span id="st-pl-count" style="font-size:11.5px;color:#64748b;font-weight:500;"></span>
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-sidebar);">
+      <span style="font-weight:600;font-size:13.5px;color:var(--text-main);">Playlist Video Selector</span>
+      <span id="st-pl-count" style="font-size:11.5px;color:var(--text-muted);font-weight:500;"></span>
     </div>
     <div style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;">
       <div>
-        <div id="st-pl-title" style="font-size:12px;font-weight:600;color:#0284c7;background:#f0f9ff;border:1px solid #bae6fd;padding:8px 12px;border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Loading playlist...</div>
+        <div id="st-pl-title" style="font-size:12px;font-weight:600;color:var(--primary);background:var(--bg-hover);border:1px solid var(--border-strong);padding:8px 12px;border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Loading playlist...</div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
         <button id="st-pl-toggle-all" type="button" class="small-button" style="height:26px;font-size:11.5px;">Select / Deselect All</button>
-        <span style="color:#64748b;font-size:11.5px;">Check videos to download</span>
+        <span style="color:var(--text-muted);font-size:11.5px;">Check videos to download</span>
       </div>
-      <div id="st-pl-list" style="height:260px;max-height:260px;overflow-y:auto;background:#ffffff;border:1px solid #cbd5e1;border-radius:6px;padding:8px;font-size:12px;margin-bottom:10px;">
-        <div style="padding:20px;text-align:center;color:#64748b;">Scanning playlist items...</div>
+      <div id="st-pl-list" style="height:260px;max-height:260px;overflow-y:auto;background:var(--bg-window);border:1px solid var(--border-strong);border-radius:6px;padding:8px;font-size:12px;margin-bottom:10px;">
+        <div style="padding:20px;text-align:center;color:var(--text-muted);">Scanning playlist items...</div>
       </div>
-      <div style="background:#f8fafc;padding:10px 14px;border-radius:8px;border:1px solid #e2e8f0;">
+      <div style="background:var(--bg-sidebar);padding:10px 14px;border-radius:8px;border:1px solid var(--border-subtle);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <label style="font-size:12px;font-weight:600;color:#334155;">Available Formats (Live from video):</label>
-          <span id="st-pl-q-status" style="font-size:11px;color:#64748b;">Fetching formats...</span>
+          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);">Available Formats (Live from video):</label>
+          <span id="st-pl-q-status" style="font-size:11px;color:var(--text-muted);">Fetching formats...</span>
         </div>
-        <select id="st-pl-quality" style="width:100%;height:32px;background:#ffffff;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;color:#0f172a;outline:none;padding:0 8px;">
+        <select id="st-pl-quality" style="width:100%;height:32px;background:var(--bg-window);border:1px solid var(--border-strong);border-radius:6px;font-size:12px;color:var(--text-main);outline:none;padding:0 8px;">
           <option>Loading original video qualities...</option>
         </select>
       </div>
     </div>
-    <div style="display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;background:#f8fafc;border-top:1px solid #e2e8f0;">
+    <div style="display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;background:var(--bg-sidebar);border-top:1px solid var(--border-subtle);">
       <button id="st-pl-cancel" type="button" class="button" style="min-width:80px;">Cancel</button>
       <button id="st-pl-download" type="button" class="button primary" style="min-width:140px;">Download Selected</button>
     </div>
@@ -416,7 +416,7 @@ window.promptPlaylistVideos = async function(playlistUrl) {
   title.textContent = 'Fetching playlist details...';
   countSpan.textContent = '';
   list.replaceChildren();
-  { const scanning = document.createElement('div'); scanning.style.cssText = 'padding:10px;text-align:center;color:#666;font-size:12px;'; scanning.textContent = 'Scanning playlist items...'; list.append(scanning); }
+  { const scanning = document.createElement('div'); scanning.style.cssText = 'padding:10px;text-align:center;color:var(--text-muted);font-size:12px;'; scanning.textContent = 'Scanning playlist items...'; list.append(scanning); }
   qStatus.textContent = 'Waiting for playlist...';
   setPlaylistOptions(qSelect, [{ value: '', label: 'Please wait...' }]);
   btnDl.disabled = true;
@@ -452,11 +452,11 @@ window.promptPlaylistVideos = async function(playlistUrl) {
 
         res.items.forEach((item, idx) => {
           const row = document.createElement('label');
-          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 6px;border-bottom:1px solid #f0f0f0;cursor:pointer;font-size:12px;';
+          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 6px;border-bottom:1px solid var(--border-subtle);color:var(--text-main);cursor:pointer;font-size:12px;';
           const chk = document.createElement('input');
           chk.type = 'checkbox'; chk.className = 'st-pl-chk'; chk.value = item.url; chk.checked = true; chk.style.cssText = 'cursor:pointer;';
           const num = document.createElement('span');
-          num.style.cssText = 'color:#555;font-weight:600;width:24px;'; num.textContent = `#${item.index}`;
+          num.style.cssText = 'color:var(--text-secondary);font-weight:600;width:24px;'; num.textContent = `#${item.index}`;
           const titleSpan = document.createElement('span');
           titleSpan.style.cssText = 'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
           titleSpan.title = item.title; titleSpan.textContent = item.title;
@@ -962,7 +962,7 @@ async function start() { try { await refresh(); window.applyPreventSleep?.(); if
             desc.append(document.createTextNode('Current version: '), element('strong', '', res.current || ''), document.createTextNode(' \u2192 Latest: '), element('strong', '', res.latest || ''));
             const progressTxt = document.createElement('span');
             progressTxt.id = 'up-progress-txt';
-            progressTxt.style.cssText = 'font-size:11.5px;color:#64748b;display:block;margin-top:6px;';
+            progressTxt.style.cssText = 'font-size:11.5px;color:var(--text-muted);display:block;margin-top:6px;';
             progressTxt.textContent = 'A new installer is available. Click below to install.';
             desc.append(document.createElement('br'), progressTxt);
             footer.replaceChildren();
@@ -976,13 +976,22 @@ async function start() { try { await refresh(); window.applyPreventSleep?.(); if
               installBtn.disabled = true;
               installBtn.textContent = 'Downloading...';
               progressTxt.textContent = 'Downloading update installer... The application will restart automatically.';
+              const stopProgress = typeof api.onUpdateProgress === 'function'
+                ? api.onUpdateProgress(({ received, total }) => {
+                    const percent = total ? Math.min(100, Math.floor(received / total * 100)) : null;
+                    progressTxt.textContent = percent === null
+                      ? 'Downloading update installer... The application will restart automatically.'
+                      : `Downloading update installer... ${percent}% — the application will restart automatically.`;
+                    installBtn.textContent = percent === null ? 'Downloading...' : `Downloading ${percent}%`;
+                  })
+                : null;
               try {
                 await call('installUpdateNow', { downloadUrl: res.downloadUrl, fileName: res.fileName });
               } catch (err) {
                 progressTxt.textContent = `Auto-install failed: ${messageOf(err)}`;
                 installBtn.disabled = false;
                 installBtn.textContent = 'Try again';
-              }
+              } finally { stopProgress?.(); }
             });
             footer.append(laterBtn, installBtn);
           } else {
@@ -1065,10 +1074,10 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       if (expected === actual) {
-        hashStatus.style.color = "#107c41";
+        hashStatus.style.color = "var(--success)";
         hashStatus.textContent = "✔ Checksum MATCH! The downloaded file is 100% authentic.";
       } else {
-        hashStatus.style.color = "#d83b01";
+        hashStatus.style.color = "var(--danger)";
         hashStatus.textContent = "✖ Checksum MISMATCH! File may be corrupt or tampered.";
       }
     }

@@ -224,7 +224,7 @@ if (process.argv.includes('--native-host')) {
         // C1+C2+H7: returns a structured result; the renderer renders the
         // three states distinctly (update / up to date / could-not-check).
         checkForUpdates: async () => updateController.check({ manual: true }),
-        installUpdateNow: async ({ downloadUrl, fileName } = {}) => updateController.installUpdate({ downloadUrl, fileName }),
+        installUpdateNow: async ({ downloadUrl, fileName } = {}) => updateController.installUpdate({ downloadUrl, fileName, onProgress: (received, total) => { if (window && !window.isDestroyed()) window.webContents.send('downloader:update-progress', { received, total }); } }),
         integrationActive: async ({ open } = {}) => {
           integrationDialogOpen = open === true;
           if (integrationDialogOpen) { try { await connectBrowsers(); } catch (error) { connectionError = error.message; } }

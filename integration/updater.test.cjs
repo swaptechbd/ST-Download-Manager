@@ -105,7 +105,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { selectSetupAsset, lookupSha256, parseSha256Sums, fetchLatestRelease, downloadVerifiedInstaller } = require('../desktop/updater.cjs');
+const { REPO, selectSetupAsset, lookupSha256, parseSha256Sums, parseReleaseTag, releaseFromTag, fetchLatestRelease, downloadVerifiedInstaller, friendlyUpdateError, createSafeUpdateController } = require('../desktop/updater.cjs');
 
 function fakeResponse(body, contentType = 'application/json') {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
@@ -135,15 +135,44 @@ test('SHA256SUMS lookup matches spaced and dotted names, hash still exact', () =
   assert.equal(lookupSha256(sums, 'ST.Download.Manager-Windows-0.1.10.exe'), undefined);
 });
 
-test('fetchLatestRelease picks Setup even when portable is listed first', async () => {
-  const payload = JSON.stringify({ tag_name: 'v0.1.10', html_url: 'https://example.com/release', assets: [
-    { name: 'ST.Download.Manager-Windows-0.1.10.exe', browser_download_url: 'https://example.com/portable' },
-    { name: 'ST.Download.Manager-Setup.exe', browser_download_url: 'https://example.com/setup' },
-    { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/sums' }
-  ] });
-  const release = await fetchLatestRelease({ fetchImpl: async () => fakeResponse(payload) });
+test('fetchLatestRelease uses the releases/latest redirect, never the GitHub API', async () => {
+  assert.equal(REPO, 'swaptechbd/ST-Download-Manager');
+  const requested = [];
+  const release = await fetchLatestRelease({ fetchImpl: async (url, options) => {
+    requested.push(url);
+    assert.equal(options.redirect, 'manual');
+    return {
+      ok: false, status: 302,
+      headers: { get: name => name.toLowerCase() === 'location'
+        ? 'https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.11' : null }
+    };
+  } });
+  assert.deepEqual(requested, ['https://github.com/swaptechbd/ST-Download-Manager/releases/latest']);
+  assert.ok(!requested.some(url => url.includes('api.github.com')), 'update check must not call the rate-limited GitHub API');
+  assert.equal(release.tag, 'v0.1.11');
+  assert.equal(release.version, '0.1.11');
   assert.equal(release.exeAsset.name, 'ST.Download.Manager-Setup.exe');
-  assert.equal(release.sumsAsset.name, 'SHA256SUMS.txt');
+  assert.equal(release.exeAsset.browser_download_url,
+    'https://github.com/swaptechbd/ST-Download-Manager/releases/download/v0.1.11/ST.Download.Manager-Setup.exe');
+  assert.equal(release.sumsAsset.browser_download_url,
+    'https://github.com/swaptechbd/ST-Download-Manager/releases/download/v0.1.11/SHA256SUMS.txt');
+});
+
+test('parseReleaseTag only accepts this repo release tags', () => {
+  assert.equal(parseReleaseTag('https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.11'), 'v0.1.11');
+  assert.equal(parseReleaseTag('https://github.com/other/ST-Download-Manager/releases/tag/v9.9.9'), null);
+  assert.equal(parseReleaseTag('https://example.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.11'), null);
+  assert.equal(parseReleaseTag('https://github.com/swaptechbd/ST-Download-Manager/releases/tag/not-a-version'), null);
+  assert.equal(releaseFromTag('v0.1.11').exeAsset.name, 'ST.Download.Manager-Setup.exe');
+});
+
+test('update check errors are honest and never mention a rate limit', async () => {
+  await assert.rejects(
+    fetchLatestRelease({ fetchImpl: async () => ({ ok: false, status: 503, headers: { get: () => null } }) }),
+    /HTTP 503/);
+  assert.match(friendlyUpdateError(new Error('GitHub Releases responded with HTTP 503')), /HTTP 503/);
+  assert.doesNotMatch(friendlyUpdateError(new Error('GitHub Releases responded with HTTP 403')), /rate limit/i);
+  assert.match(friendlyUpdateError(new Error('fetch failed')), /internet connection/i);
 });
 
 test('downloadVerifiedInstaller verifies dotted asset against spaced sums entry and rejects portable/mismatch', async t => {
@@ -185,4 +214,59 @@ test('legacy v0.1.8 updater logic succeeds against the v0.1.10 release naming', 
   const hash = 'c'.repeat(64);
   const sums = parseSha256Sums(`${hash}  ${setupName}\n${'d'.repeat(64)}  ${portableName}\n`);
   assert.equal(sums.get(firstExe), hash, 'exact-name sums lookup must hit for the old updater');
+});
+
+test('safe controller: up-to-date check is ok, not an error', async () => {
+  const controller = createSafeUpdateController({
+    app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => os.tmpdir(), quit() {} },
+    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    spawn: () => ({ unref() {} }),
+    fetchImpl: async () => ({
+      ok: false, status: 302,
+      headers: { get: name => name.toLowerCase() === 'location'
+        ? 'https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.11' : null }
+    })
+  });
+  const result = await controller.check({ manual: true });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.hasUpdate, false);
+  assert.equal(result.latest, 'v0.1.11');
+});
+
+test('safe controller: in-app update downloads, verifies, installs without the browser', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-inapp-update-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installer = Buffer.from('fake setup installer bytes');
+  const hash = crypto.createHash('sha256').update(installer).digest('hex');
+  const requested = [];
+  const fetchImpl = async url => {
+    requested.push(url);
+    if (url.endsWith('/releases/latest')) return {
+      ok: false, status: 302,
+      headers: { get: name => name.toLowerCase() === 'location'
+        ? 'https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.11' : null }
+    };
+    if (url.endsWith('/SHA256SUMS.txt')) return fakeResponse(`${hash}  ST.Download.Manager-Setup.exe\n`, 'text/plain');
+    if (url.endsWith('/ST.Download.Manager-Setup.exe')) return fakeResponse(installer, 'application/octet-stream');
+    throw new Error(`unexpected URL ${url}`);
+  };
+  let spawned = null, quit = false;
+  const progress = [];
+  const controller = createSafeUpdateController({
+    app: { isPackaged: true, getVersion: () => '0.1.10', getPath: () => dir, quit: () => { quit = true; } },
+    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    getWindow: () => ({ isDestroyed: () => false }),
+    spawn: (file, args, options) => { spawned = { file, args, options }; return { unref() {} }; },
+    fetchImpl
+  });
+  const check = await controller.check({ manual: true });
+  assert.equal(check.hasUpdate, true);
+  assert.equal(check.latest, 'v0.1.11');
+  const result = await controller.installUpdate({ onProgress: (received, total) => progress.push([received, total]) });
+  assert.equal(result.installed, true);
+  assert.equal(quit, true);
+  assert.ok(spawned.file.endsWith('ST.Download.Manager-Setup.exe'));
+  assert.equal(fs.readFileSync(spawned.file).equals(installer), true);
+  assert.ok(progress.length >= 1 && progress.at(-1)[0] === installer.length, 'download progress is reported in-app');
+  assert.ok(!requested.some(url => url.includes('api.github.com')), 'no GitHub API request in the whole update flow');
 });

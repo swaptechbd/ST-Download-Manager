@@ -3,6 +3,26 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.11] — 2026-12-12
+
+- **Dark theme text is readable everywhere:** the connections table in the
+  progress window kept a hardcoded white background while dark-theme text is
+  near-white, so the rows were white-on-white. Every surface that hardcoded
+  a light background (connections table, completed panel, progress track,
+  dialogs, inputs, buttons, main table, status bar and more) now has a dark
+  counterpart with contrast-checked text, inline styles use theme variables,
+  and the extension popup follows the system dark scheme. Light theme is
+  unchanged in look, with explicit dark text on the connections table.
+- **Check for Updates always works, in-app:** the update check no longer
+  uses the GitHub API, whose unauthenticated rate limit made it fail with
+  "GitHub Releases returned an unexpected response" after a few checks. It
+  now reads the latest tag from the `releases/latest` redirect on
+  github.com (no API quota involved) and builds the deterministic Setup and
+  `SHA256SUMS.txt` URLs from the tag. The repository address is
+  `swaptechbd/ST-Download-Manager` everywhere. Updating downloads the Setup
+  installer inside the app with progress shown, verifies its SHA-256
+  (fail-closed), then installs — no manual download from the browser.
+
 ## [0.1.10] — 2026-12-12
 
 - **Browser downloads are actually caught (native-host "forbidden" fixed):**

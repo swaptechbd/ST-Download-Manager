@@ -13,8 +13,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const REPO = 'codewithriyad/ST-Download-Manager';
+const REPO = 'swaptechbd/ST-Download-Manager';
 const BRAND = 'ST Download Manager';
+const SETUP_ASSET_NAME = 'ST.Download.Manager-Setup.exe';
+const SUMS_ASSET_NAME = 'SHA256SUMS.txt';
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_INSTALLER_BYTES = 512 * 1024 * 1024;
 const MAX_SUMS_BYTES = 1024 * 1024;
@@ -28,7 +30,10 @@ function noPublishedRelease(error) {
 
 function friendlyUpdateError(error) {
   const message = error?.message || String(error || '');
-  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network|offline/i.test(message)) return 'Could not reach GitHub Releases. Check your internet connection and try again.';
+  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network|offline|fetch failed/i.test(message)) return 'Could not reach GitHub Releases. Check your internet connection and try again.';
+  if (/timed out/i.test(message)) return 'The update check timed out. Check your internet connection and try again.';
+  const http = /HTTP\s+(\d{3})/i.exec(message);
+  if (http) return `GitHub Releases returned HTTP ${http[1]}. Please try again later.`;
   return 'GitHub Releases returned an unexpected response. Please try again later.';
 }
 
@@ -108,7 +113,7 @@ async function fetchLimited(url, { maxBytes, timeoutMs = FETCH_TIMEOUT_MS, fetch
       current = new URL(res.headers.get('location'), current).toString();
       continue;
     }
-    if (!res.ok) throw new Error(`GitHub API responded with HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`GitHub Releases responded with HTTP ${res.status}`);
     const length = Number(res.headers.get('content-length'));
     if (Number.isFinite(length) && length > maxBytes) throw new Error('The update file is larger than expected.');
     const buf = Buffer.from(await res.arrayBuffer());
@@ -118,16 +123,48 @@ async function fetchLimited(url, { maxBytes, timeoutMs = FETCH_TIMEOUT_MS, fetch
   throw new Error('Too many redirects while checking for updates.');
 }
 
+// The update check must never depend on the GitHub API: its unauthenticated
+// rate limit (60/hour/IP) made "Check for Updates" fail with a misleading
+// "unexpected response" after a few checks. github.com/<repo>/releases/latest
+// redirects (302) to .../releases/tag/<tag> with no API quota involved, and
+// the release asset names are deterministic, so the Setup + SHA256SUMS URLs
+// are built from the tag alone. No api.github.com request is made at all.
+function parseReleaseTag(location, base = `https://github.com/${REPO}/releases/latest`) {
+  let url;
+  try { url = new URL(String(location || ''), base); } catch { return null; }
+  if (url.protocol !== 'https:' || url.hostname !== 'github.com') return null;
+  const match = new RegExp(`^/${REPO.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/releases/tag/([^/]+)/?$`, 'i').exec(url.pathname);
+  if (!match) return null;
+  let tag;
+  try { tag = decodeURIComponent(match[1]).trim(); } catch { return null; }
+  return parseVersion(tag) ? tag : null;
+}
+function releaseFromTag(tag) {
+  const downloadBase = `https://github.com/${REPO}/releases/download/${encodeURIComponent(tag)}`;
+  return {
+    tag,
+    version: tag.replace(/^v/i, '').trim(),
+    htmlUrl: `https://github.com/${REPO}/releases/tag/${encodeURIComponent(tag)}`,
+    exeAsset: { name: SETUP_ASSET_NAME, browser_download_url: `${downloadBase}/${SETUP_ASSET_NAME}` },
+    sumsAsset: { name: SUMS_ASSET_NAME, browser_download_url: `${downloadBase}/${SUMS_ASSET_NAME}` }
+  };
+}
 async function fetchLatestRelease({ fetchImpl = fetch } = {}) {
-  const { body } = await fetchLimited(`https://api.github.com/repos/${REPO}/releases/latest`, { maxBytes: 2 * 1024 * 1024, fetchImpl });
-  let data;
-  try { data = JSON.parse(body.toString('utf8')); } catch { throw new Error('GitHub Releases returned an unexpected response.'); }
-  const tag = String(data.tag_name || data.name || '').trim();
-  if (!tag) throw new Error('GitHub Releases returned no version.');
-  const assets = Array.isArray(data.assets) ? data.assets : [];
-  const exeAsset = selectSetupAsset(assets);
-  const sumsAsset = assets.find(a => a?.name && /^SHA256SUMS\.txt$/i.test(a.name) && a.browser_download_url);
-  return { tag, version: tag.replace(/^v/i, '').trim(), htmlUrl: data.html_url || `https://github.com/${REPO}/releases`, exeAsset: exeAsset || null, sumsAsset: sumsAsset || null };
+  const latestUrl = `https://github.com/${REPO}/releases/latest`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetchImpl(latestUrl, { headers: { 'User-Agent': BRAND }, signal: controller.signal, redirect: 'manual' });
+  } catch (error) {
+    if (error?.name === 'AbortError') throw new Error('The update check timed out.');
+    throw error;
+  } finally { clearTimeout(timer); }
+  const location = res.headers?.get?.('location');
+  const tag = parseReleaseTag(location, latestUrl) || parseReleaseTag(res.url, latestUrl);
+  if (tag) return releaseFromTag(tag);
+  if (!res.ok && !(res.status >= 300 && res.status < 400)) throw new Error(`GitHub Releases responded with HTTP ${res.status}`);
+  throw new Error('GitHub Releases returned an unexpected response.');
 }
 
 // Download + SHA-256-verify an installer asset. Fail-closed: no SHA256SUMS
@@ -300,13 +337,13 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
       return { status: 'error', hasUpdate: false, current: `v${current}`, error: friendlyUpdateError(error) };
     }
   };
-  const installUpdate = async ({ downloadUrl, fileName } = {}) => {
+  const installUpdate = async ({ downloadUrl, fileName, onProgress } = {}) => {
     const current = currentVersionOf(app);
     const release = available || await fetchLatestRelease({ fetchImpl }).catch(error => { throw new Error(friendlyUpdateError(error)); });
     if (!isNewerVersion(release.version, current)) throw new Error('No newer version is available.');
     const exeAsset = release.exeAsset && (!downloadUrl || release.exeAsset.browser_download_url === downloadUrl) ? release.exeAsset : { name: sanitizeAssetName(fileName) || sanitizeAssetName(release.exeAsset?.name), browser_download_url: downloadUrl || release.exeAsset?.browser_download_url };
     if (!exeAsset?.browser_download_url) throw new Error('This release has no installer to download.');
-    const verified = await downloadVerifiedInstaller({ exeAsset, sumsAsset: release.sumsAsset, tempDirectory: app.getPath('temp'), fetchImpl });
+    const verified = await downloadVerifiedInstaller({ exeAsset, sumsAsset: release.sumsAsset, tempDirectory: app.getPath('temp'), fetchImpl, onProgress });
     const active = activeDownloadCount();
     const detail = active
       ? `${active} download${active === 1 ? ' is' : 's are'} active. Choose Later to let them finish before restarting.`
@@ -337,4 +374,4 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
   return { check, installUpdate, start, promptForAvailableUpdate, available: () => available };
 }
 
-module.exports = { REPO, BRAND, CHECK_INTERVAL_MS, createUpdateController, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, normalizeAssetName, lookupSha256, isSetupAsset, selectSetupAsset, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };
+module.exports = { REPO, BRAND, SETUP_ASSET_NAME, SUMS_ASSET_NAME, CHECK_INTERVAL_MS, createUpdateController, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, normalizeAssetName, lookupSha256, isSetupAsset, selectSetupAsset, parseReleaseTag, releaseFromTag, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };

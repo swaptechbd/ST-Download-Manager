@@ -46,7 +46,7 @@
           <input type="number" id="speed-limit" min="0" max="1048576" required>
         </div>
       </fieldset>
-      <fieldset style="margin-top: 10px; border: 1px solid #c4c4c4; padding: 10px; border-radius: 4px;">
+      <fieldset style="margin-top: 10px; border: 1px solid var(--border-strong); padding: 10px; border-radius: 4px;">
         <legend style="padding: 0 4px; font-size: 11px; font-weight: 600;">Power & Automation</legend>
         <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
           <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
@@ -54,7 +54,7 @@
           </label>
         </div>
       </fieldset>
-      <fieldset style="margin-top: 10px; border: 1px solid #c4c4c4; padding: 10px; border-radius: 4px;">
+      <fieldset style="margin-top: 10px; border: 1px solid var(--border-strong); padding: 10px; border-radius: 4px;">
         <legend style="padding: 0 4px; font-size: 11px; font-weight: 600;">Audio Feedback & Notifications</legend>
         <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
           <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
@@ -112,11 +112,11 @@
     <div style="width: 56px; height: 56px; border-radius: 14px; background: linear-gradient(135deg, #0284c7, #38bdf8); display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.3);">
       <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
     </div>
-    <div style="font-size: 16px; font-weight: 700; color: #0f172a;">ST Download Manager <span id="about-version" style="font-size: 12px; font-weight: 600; color: #0284c7; background: #e0f2fe; padding: 2px 8px; border-radius: 12px;"></span></div>
-    <p style="font-size: 12.5px; color: #475569; margin: 0; line-height: 1.5;">Fast, smart, and ultra-reliable multi-threaded download manager with seamless browser integration.</p>
-    <div style="width: 100%; height: 1px; background: #e2e8f0; margin: 4px 0;"></div>
-    <div style="font-size: 11.5px; color: #64748b; line-height: 1.6;">
-      <div>Developed with ❤️ by <strong style="color: #0f172a;">Swap Tech</strong></div>
+    <div style="font-size: 16px; font-weight: 700; color: var(--text-main);">ST Download Manager <span id="about-version" style="font-size: 12px; font-weight: 600; color: #0284c7; background: #e0f2fe; padding: 2px 8px; border-radius: 12px;"></span></div>
+    <p style="font-size: 12.5px; color: var(--text-secondary); margin: 0; line-height: 1.5;">Fast, smart, and ultra-reliable multi-threaded download manager with seamless browser integration.</p>
+    <div style="width: 100%; height: 1px; background: var(--border-subtle); margin: 4px 0;"></div>
+    <div style="font-size: 11.5px; color: var(--text-muted); line-height: 1.6;">
+      <div>Developed with ❤️ by <strong style="color: var(--text-main);">Swap Tech</strong></div>
       <div>Dr Nuruzzaman Plaza, Kanagoli, Santhia Bazar, Pabna</div>
     </div>
   </div>
@@ -135,8 +135,8 @@
     <div style="width: 52px; height: 52px; border-radius: 12px; background: #e0f2fe; display: flex; align-items: center; justify-content: center; color: #0284c7;">
       <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
     </div>
-    <div style="font-size: 15px; font-weight: 700; color: #0f172a;" id="update-status-title">ST Download Manager is up to date!</div>
-    <p style="font-size: 12.5px; color: #64748b; margin: 0; line-height: 1.5;" id="update-status-desc">You are running the latest version.</p>
+    <div style="font-size: 15px; font-weight: 700; color: var(--text-main);" id="update-status-title">ST Download Manager is up to date!</div>
+    <p style="font-size: 12.5px; color: var(--text-muted); margin: 0; line-height: 1.5;" id="update-status-desc">You are running the latest version.</p>
   </div>
   <div class="dialog-footer" style="justify-content: center;">
     <button type="button" class="button primary" data-close style="min-width: 90px;">OK</button>
