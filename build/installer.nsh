@@ -23,7 +23,7 @@ Function browserSetupPage
   ${IfNot} ${Errors}
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Browser download buttons" "Add the published Awesome Downloader extension."
+  !insertmacro MUI_HEADER_TEXT "Browser download buttons" "Add the published ST Download Manager extension."
   nsDialogs::Create 1018
   Pop $0
   ${NSD_CreateLabel} 0 0 100% 42u "Setup can ask Chrome and Edge to add the official extension. Windows will request administrator permission for this step. Your browser will ask you to enable the extension, usually after restarting the browser."
@@ -59,8 +59,8 @@ FunctionEnd
   ${IfNot} ${Silent}
   ${AndIf} $browserSetupSelected == ${BST_CHECKED}
     InitPluginsDir
-    File /oname=$PLUGINSDIR\AwesomeBrowserSetup.exe "${BUILD_RESOURCES_DIR}\browser-setup-helper.exe"
-    !insertmacro AwesomeShellExecResult "runas" "$PLUGINSDIR\AwesomeBrowserSetup.exe" '/owner=$\"$INSTDIR$\"' $0 $1
+    File /oname=$PLUGINSDIR\STBrowserSetup.exe "${BUILD_RESOURCES_DIR}\browser-setup-helper.exe"
+    !insertmacro STShellExecResult "runas" "$PLUGINSDIR\STBrowserSetup.exe" '/owner=$\"$INSTDIR$\"' $0 $1
     ${If} $1 != 0
       MessageBox MB_OK "The app is installed. Automatic browser setup was not completed. You can install the extension later from Browser integration."
     ${ElseIf} $0 != 0
@@ -84,8 +84,8 @@ FunctionEnd
     ReadRegDWORD $0 SHCTX "${INSTALL_REGISTRY_KEY}" "AutomaticBrowserSetup"
     ${If} $0 == 1
       InitPluginsDir
-      File /oname=$PLUGINSDIR\AwesomeBrowserSetup.exe "${BUILD_RESOURCES_DIR}\browser-setup-helper.exe"
-      !insertmacro AwesomeShellExecResult "runas" "$PLUGINSDIR\AwesomeBrowserSetup.exe" '/remove /owner=$\"$INSTDIR$\"' $0 $1
+      File /oname=$PLUGINSDIR\STBrowserSetup.exe "${BUILD_RESOURCES_DIR}\browser-setup-helper.exe"
+      !insertmacro STShellExecResult "runas" "$PLUGINSDIR\STBrowserSetup.exe" '/remove /owner=$\"$INSTDIR$\"' $0 $1
       ${If} $1 != 0
       ${OrIf} $0 != 0
         ${IfNot} ${Silent}

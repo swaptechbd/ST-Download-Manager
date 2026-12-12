@@ -11,7 +11,7 @@ Section
     StrCpy $1 0
     ExecShellWait "open" "${CHILD_FILE}" '${CHILD_ARGUMENTS}' SW_HIDE $0
   !else
-    !insertmacro AwesomeShellExecResult "open" "${CHILD_FILE}" '${CHILD_ARGUMENTS}' $0 $1
+    !insertmacro STShellExecResult "open" "${CHILD_FILE}" '${CHILD_ARGUMENTS}' $0 $1
   !endif
   ${If} $1 != 0
     SetErrorLevel 99

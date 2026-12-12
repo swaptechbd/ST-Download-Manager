@@ -42,8 +42,8 @@ Store User Data Policy, including the Limited Use requirements.
 
 ## Software updates
 
-Installed desktop builds contact GitHub Releases to check for new Awesome
-Downloader versions. The update check uses GitHub's standard release service and
+Installed desktop builds contact GitHub Releases to check for new ST Download Manager
+versions. The update check uses GitHub's standard release service and
 does not add a project-specific identifier or analytics event. Updates require
 the user's approval before download and again before restart.
 

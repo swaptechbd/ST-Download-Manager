@@ -13,15 +13,15 @@ ST Download Manager desktop app.
 
 **Detailed description:**
 
-ST Download Manager Integration connects supported web pages to the Awesome
-Downloader desktop application. It detects direct media and file downloads,
+ST Download Manager Integration connects supported web pages to the
+ST Download Manager desktop application. It detects direct media and file downloads,
 shows available qualities near supported video players, and sends only the
 option you choose to the desktop app.
 
 - Choose a detected video or audio quality from the page.
 - Send links, video, and audio from the right-click menu.
-- Leave normal browser downloads in the browser; send a link to Awesome
-  Downloader only when you choose one of the extension's download actions.
+- Leave normal browser downloads in the browser; send a link to ST Download
+  Manager only when you choose one of the extension's download actions.
 - Keep detection and download history on your computer; no project analytics or
   advertising service receives your browsing activity.
 
@@ -30,10 +30,10 @@ to start. Availability depends on the site and media format. DRM-protected,
 live, private, and sign-in-restricted media may not work. Download only content
 you own or are permitted to save.
 
-**Homepage:** https://github.com/Ahmadkhattak1/awesome-downloader
+**Homepage:** https://github.com/swaptechbd/ST-Download-Manager
 
 **Privacy policy:**
-https://github.com/Ahmadkhattak1/awesome-downloader/blob/main/PRIVACY.md
+https://github.com/swaptechbd/ST-Download-Manager/blob/main/PRIVACY.md
 
 ## Single purpose
 

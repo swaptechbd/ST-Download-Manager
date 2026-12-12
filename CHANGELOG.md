@@ -3,6 +3,32 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.8] — 2026-12-12
+
+Hotfix: v0.1.7 would not start on Windows.
+
+- **Startup crash fixed:** `NativeHostLauncher.cs` was checked out with CRLF
+  line endings on Windows, so its SHA-256 no longer matched the shipped LF
+  hash and `prepareNativeHost` threw before the window opened. The source is
+  now pinned to LF in `.gitattributes`, the hash check normalizes line
+  endings, and CI compiles and ships a prebuilt `native-host.exe` so no
+  runtime compile is needed.
+- **Integration failure no longer blocks startup:** if browser-integration
+  setup fails for any reason, the app still opens with a warning and
+  downloads keep working; integration stays degraded until it succeeds.
+- **Existing extension auto-matches:** if "ST Download Manager Integration"
+  is already installed in Chrome/Edge/Brave/Firefox (any version, any
+  folder), the app recognizes it by identity and registers it with the
+  native host automatically — no need to load it again. The app also
+  overwrites its extension folder with the new version's files on start,
+  and the extension reloads itself once when it sees a newer desktop, so
+  an already-installed extension updates itself to match. An older extension
+  under a different name is never matched; remove that one first.
+- **Extension identity:** the extension is "ST Download Manager Integration"
+  v0.1.8 everywhere; remaining old-name references in the installer, docs and
+  user-agent are renamed. Remove any older extension with a different name
+  from your browser, then load the included extension folder again.
+
 ## [0.1.7] — 2026-12-11
 
 Security and reliability release. Every issue found in the full A-Z audit

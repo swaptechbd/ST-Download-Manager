@@ -10,6 +10,9 @@ function disabled(entry) {
 
 function publishedState(settings, removed = []) {
   const entry = settings[EXTENSION_ID];
+  // The published ID under its old pre-rename name is not this extension:
+  // it must be removed, not reported as connected.
+  if (entry?.manifest?.name && entry.manifest.name !== 'ST Download Manager Integration') return 'missing';
   const reasons = entry?.disable_reasons;
   const awaitingApproval = Array.isArray(reasons) ? reasons.some(value => (value & 8192) !== 0) : (reasons & 8192) !== 0;
   if (awaitingApproval) return 'approval';

@@ -16,6 +16,26 @@ const FIREFOX_ADDON_ID = 'st-download-manager@swaptechbd.com';
 const NATIVE_HOST_SOURCE_SHA256 = 'cdf14f46a0febee4e9c7ef4c5d385737e6c0472ab54bcf2485bf9b167fc08a01';
 const MAX_BACKUPS_KEPT = 3;
 
+// Line endings must not change the verdict: a Windows checkout/copy can turn
+// the shipped LF source into CRLF (that mismatch crashed v0.1.7 on startup).
+// Normalize CRLF/CR to LF (and drop a BOM) before hashing, so the same source
+// passes however it was checked out, while any real change still fails.
+function nativeHostSourceHash(source) {
+  const text = Buffer.isBuffer(source) ? source.toString('utf8') : String(source);
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+function verifyNativeHostSource(source) {
+  return nativeHostSourceHash(source) === NATIVE_HOST_SOURCE_SHA256;
+}
+// Browser integration is optional: a setup failure must degrade integration,
+// never stop the app from starting. Returns {ok} / {ok:false,error} instead
+// of throwing, so startup can warn and continue.
+async function attemptIntegrationSetup(setup) {
+  try { await setup(); return { ok: true, error: '' }; }
+  catch (error) { return { ok: false, error: error?.message || String(error) }; }
+}
+
 function requireWindows(feature) {
   if (process.platform !== 'win32') throw new Error(`${feature} is only available on Windows.`);
 }
@@ -38,6 +58,23 @@ const BROWSERS = {
   Opera: { registry: 'Google\\Chrome', data: 'Opera Software/Opera Stable', dataRoot: 'roaming', rootProfile: true },
   Firefox: { registry: 'Mozilla', data: 'Mozilla/Firefox/Profiles', dataRoot: 'roaming', firefox: true }
 };
+
+const EXTENSION_NAME = 'ST Download Manager Integration';
+// Identity match for an already-installed extension: an older version or a
+// copy loaded from another folder must auto-connect without the user loading
+// it again, so files are NOT required to be byte-identical to the shipped
+// ones. The name alone is not enough either — the manifest must also carry
+// the known markers of this extension (description, nativeMessaging
+// permission, background entry). An old extension under a different name
+// never matches here; the user is told to remove it instead.
+function isStExtensionManifest(manifest) {
+  if (!manifest || manifest.name !== EXTENSION_NAME) return false;
+  const description = typeof manifest.description === 'string' && manifest.description.includes('ST Download Manager');
+  const nativeMessaging = Array.isArray(manifest.permissions) && manifest.permissions.includes('nativeMessaging');
+  const background = manifest.background?.service_worker === 'background.js'
+    || (Array.isArray(manifest.background?.scripts) && manifest.background.scripts.includes('background.js'));
+  return description && nativeMessaging && background;
+}
 
 function browserSpec(browser) {
   const spec = BROWSERS[browser];
@@ -129,27 +166,46 @@ async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localA
       setupStates.push(inspected.state);
         try {
           const settings = inspected.settings;
+          const profileDir = path.join(root, profile.name);
           for (const [id, entry] of Object.entries(settings)) {
-            if (id === require('./extension-store.cjs').EXTENSION_ID) {
-              if (inspected.state === 'connected') {
-                ids.add(id); matchedProfiles.add(profile.name);
-              }
-              continue;
-            }
+            if (!/^[a-p]{32}$/.test(id)) continue;
             if (require('./browser-extension-state.cjs').disabled(entry)) continue;
-            if (!/^[a-p]{32}$/.test(id) || !entry.path || !path.isAbsolute(entry.path)) continue;
-            const installed = await fs.realpath(entry.path).catch(() => null);
-            let ownExtension=installed?.toLowerCase()===expected.toLowerCase();
-            if(installed&&!ownExtension){
-              const manifest=JSON.parse(await fs.readFile(path.join(installed,'manifest.json'),'utf8'));
-              const background=await fs.readFile(path.join(installed,'background.js'),'utf8');
-              // H15: a name + a host string is trivially spoofed, so an
-              // unpacked copy only counts when its background script is
-              // byte-identical to the shipped one.
-              const shippedBackground=await fs.readFile(path.join(expected,'background.js'),'utf8').catch(()=>null);
-              ownExtension=shippedBackground!==null&&background===shippedBackground&&manifest.name==='ST Download Manager Integration'&&manifest.background?.service_worker==='background.js';
+            // Where the extension files live, when the profile tells us:
+            // unpacked copies carry an absolute path, store installs a path
+            // relative to the profile's Extensions folder.
+            let extensionDir = null;
+            if (entry.path && path.isAbsolute(entry.path)) extensionDir = await fs.realpath(entry.path).catch(() => entry.path);
+            else if (entry.path) extensionDir = path.join(profileDir, 'Extensions', entry.path);
+            // The shipped folder itself is ours by definition.
+            if (extensionDir && extensionDir.toLowerCase() === expected.toLowerCase()) {
+              ids.add(id); matchedProfiles.add(profile.name); continue;
             }
-            if (ownExtension) { ids.add(id); matchedProfiles.add(profile.name); }
+            // Manifest from profile state first, then from the extension
+            // folder itself. Nothing else about the browser is read.
+            let manifest = entry.manifest || null;
+            if (!manifest?.name && extensionDir) {
+              manifest = await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8')
+                .then(raw => JSON.parse(raw)).catch(() => manifest);
+            }
+            if (manifest?.name) {
+              // A named extension matches only on ST identity (any version,
+              // any folder). A different name — including the old pre-rename
+              // extension, even under the published store ID — never matches.
+              if (!isStExtensionManifest(manifest)) continue;
+              // When the background script is readable it must talk to this
+              // app's native host; content may differ across versions.
+              if (extensionDir) {
+                const background = await fs.readFile(path.join(extensionDir, 'background.js'), 'utf8').catch(() => null);
+                if (background !== null && !background.includes(NATIVE_HOST)) continue;
+              }
+              ids.add(id); matchedProfiles.add(profile.name); continue;
+            }
+            // No name anywhere: legacy profile entries for the published
+            // extension carry only a path/version. The store ID is the
+            // identity in that case (a named old copy is handled above).
+            if (id === require('./extension-store.cjs').EXTENSION_ID && inspected.state === 'connected') {
+              ids.add(id); matchedProfiles.add(profile.name);
+            }
           }
         } catch { /* A running browser can temporarily replace a preference file. */ }
     }
@@ -195,8 +251,7 @@ async function prepareNativeHost(integrationRoot, executable) {
     let source;
     try { source = await fs.readFile(sourcePath); }
     catch { throw new Error('native-host.exe is missing and its source (NativeHostLauncher.cs) was not found. Install a prebuilt native-host.exe instead of compiling.'); }
-    const actual = crypto.createHash('sha256').update(source).digest('hex');
-    if (actual !== NATIVE_HOST_SOURCE_SHA256) throw new Error('NativeHostLauncher.cs does not match its expected hash, so it will not be compiled. Install a prebuilt native-host.exe.');
+    if (!verifyNativeHostSource(source)) throw new Error('NativeHostLauncher.cs does not match its expected hash, so it will not be compiled. Install a prebuilt native-host.exe.');
     const compiler = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
     try { await fs.access(compiler); }
     catch { throw new Error('native-host.exe is missing and csc.exe was not found. Install a prebuilt native-host.exe.'); }
@@ -204,4 +259,4 @@ async function prepareNativeHost(integrationRoot, executable) {
   }
   await fs.writeFile(path.join(folder, 'runtime-path.txt'), executable, 'utf8');
 }
-module.exports = { BROWSERS, browserSpec, registerBrowser, connectInstalledBrowsers, prepareNativeHost, NATIVE_HOST, FIREFOX_ADDON_ID, NATIVE_HOST_SOURCE_SHA256 };
+module.exports = { BROWSERS, EXTENSION_NAME, isStExtensionManifest, browserSpec, registerBrowser, connectInstalledBrowsers, prepareNativeHost, attemptIntegrationSetup, nativeHostSourceHash, verifyNativeHostSource, NATIVE_HOST, FIREFOX_ADDON_ID, NATIVE_HOST_SOURCE_SHA256 };

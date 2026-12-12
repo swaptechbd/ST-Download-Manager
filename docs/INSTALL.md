@@ -5,8 +5,8 @@
 Windows 10/11, 64-bit Intel/AMD PCs are the intended target. Native ARM builds
 are not provided. YouTube speed and compatibility vary.
 
-Open the project's [latest release](https://github.com/Ahmadkhattak1/awesome-downloader/releases/latest)
-and download **Awesome-Downloader-Setup.exe** from Assets. You do not need a GitHub
+Open the project's [latest release](https://github.com/swaptechbd/ST-Download-Manager/releases/latest)
+and download **ST.Download.Manager-Setup.exe** from Assets. You do not need a GitHub
 account, Git, Node.js, or a terminal to install the application. Do not download
 the automatically generated "Source code" archives to install it.
 
@@ -31,8 +31,8 @@ When you finish an installation with browser setup selected, the app opens its
 Browser integration window so you can see what still needs your approval.
 
 If a browser says **Enable extension**, it has downloaded the extension but needs
-your approval. Open that browser's **Action required** menu and enable **Awesome
-Downloader Integration**. If the prompt is missing, open its Extensions page and
+your approval. Open that browser's **Action required** menu and enable **ST Download
+Manager Integration**. If the prompt is missing, open its Extensions page and
 enable the extension there. A **Reinstall needed** status means the extension was
 previously removed in that browser profile: click **Reinstall extension** in the
 app, then **Add to Chrome** (or the equivalent button) in the store. Browser

@@ -3,13 +3,13 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-function harness({initialData={},webRequest={},nativeFormats}={}) {
-  const events={},specs={},nativeRequests=[],downloadCalls=[],badgeCalls=[];
+function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0.1.8',desktopVersion}={}) {
+  const events={},specs={},nativeRequests=[],downloadCalls=[],badgeCalls=[],reloadCalls=[];
   const clock={now:Date.now()};
   const event=name=>({addListener(fn,filter,spec){events[name]=fn;specs[name]=spec;}});
   const data=structuredClone(initialData),downloads=new Map();
   const storage={async get(key){return structuredClone({[key]:data[key]});},async set(value){Object.assign(data,structuredClone(value));},async remove(key){delete data[key];}};
-  const browser={runtime:{id:'extension-id',getManifest:()=>({version:'0.1.7'}),onMessage:event('message'),onInstalled:event('installed'),async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));if(payload.action==='formats'&&nativeFormats!==undefined)return structuredClone(nativeFormats);return {ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{async setBadgeText(opts){badgeCalls.push(opts);}}};
+  const browser={runtime:{id:'extension-id',getManifest:()=>({version:extensionVersion}),onMessage:event('message'),onInstalled:event('installed'),onStartup:event('startup'),reload(){reloadCalls.push(true);},async sendNativeMessage(host,payload){nativeRequests.push(structuredClone(payload));if(payload.action==='formats'&&nativeFormats!==undefined)return structuredClone(nativeFormats);return desktopVersion?{ok:true,desktopVersion}:{ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{async setBadgeText(opts){badgeCalls.push(opts);}}};
   Object.assign(browser.downloads,{
     async pause(id){downloadCalls.push(['pause',id]);downloads.get(id).state='paused';},
     async resume(id){downloadCalls.push(['resume',id]);downloads.get(id).state='in_progress';},
@@ -17,13 +17,13 @@ function harness({initialData={},webRequest={},nativeFormats}={}) {
   });
   browser.tabs.sendMessage=async()=>({ok:true});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,Date:{now:()=>clock.now},btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
-  return {events,specs,data,clock,nativeRequests,downloadCalls,badgeCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
+  return {events,specs,data,clock,nativeRequests,downloadCalls,badgeCalls,reloadCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
 }
 test('video selection forwards explicit one-click download intent and the extension version',async()=>{
   const h=harness(),sender={id:'extension-id',tab:{id:3}};
   await h.request({action:'download',item:{url:'https://example.com/video.mp4',startNow:true}},sender);
   assert.equal(h.nativeRequests[0].startNow,true);
-  assert.equal(h.nativeRequests[0].extensionVersion,'0.1.7');
+  assert.equal(h.nativeRequests[0].extensionVersion,'0.1.8');
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},sender);
   assert.equal(h.nativeRequests[1].startNow,false);
 });
@@ -228,7 +228,7 @@ test('popup YouTube list falls back to the desktop formats list when nothing was
   const h=harness({nativeFormats:{ok:true,items:[{url:'https://www.youtube.com/watch?v=wLdZWyLOJCI',youtubeFormat:'137+140',format:'MP4',quality:'1080p',audioState:'Video + audio',title:'Desktop formats',outputFormat:'mp4'}]}});
   const result=await h.request({action:'listForTab',tabId:9,tabUrl:'https://www.youtube.com/watch?v=wLdZWyLOJCI'},{id:'extension-id'});
   assert.equal(result.items.length,1);assert.equal(result.items[0].quality,'1080p');assert.equal(result.items[0].youtubeFormat,'137+140');
-  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.7');
+  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.8');
 });
 
 test('an invalid separate audio URL warns instead of silently dropping audio',async()=>{
@@ -244,4 +244,33 @@ test('navigation clears the download badge',async()=>{
   assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'OK');
   h.events.updated(3,{status:'loading'});
   assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'');
+});
+
+test('older installed extension reloads itself once when the desktop is newer',async()=>{
+  const h=harness({extensionVersion:'0.1.7',desktopVersion:'0.1.8'});
+  await h.events.startup();
+  // checkDesktopVersion is fire-and-forget from the event; let it settle.
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(h.nativeRequests[0].action,'ping');
+  assert.equal(h.reloadCalls.length,1);
+  assert.equal(h.data.extensionReloadAttemptedFor,'0.1.8');
+  // Files did not change (still 0.1.7): never reload-loop for the same desktop.
+  await h.events.startup();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(h.reloadCalls.length,1);
+});
+
+test('same-version extension does not reload',async()=>{
+  const h=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.8',initialData:{extensionReloadAttemptedFor:'0.1.8'}});
+  await h.events.startup();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(h.reloadCalls.length,0);
+  assert.equal(h.data.extensionReloadAttemptedFor,undefined);
+});
+
+test('a download response from a newer desktop also triggers the one-time reload',async()=>{
+  const h=harness({extensionVersion:'0.1.7',desktopVersion:'0.1.8'});
+  await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},{id:'extension-id',tab:{id:3}});
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(h.reloadCalls.length,1);
 });

@@ -1,0 +1,102 @@
+// Windows CI end-to-end proof that browser integration actually works in the
+// packaged build — not just that the app survives its failure. Any failed
+// check exits non-zero and blocks the release.
+// Usage: node scripts/verify-windows-integration.cjs <packaged resources/browser dir>
+const fs = require('node:fs/promises');
+const nodeFs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
+const exec = promisify(execFile);
+
+function pass(label) { console.log(`PASS ${label}`); }
+function check(condition, label) { if (!condition) throw new Error(`FAIL ${label}`); pass(label); }
+
+async function pingNativeHost(exe) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, [], { windowsHide: true });
+    const timer = setTimeout(() => { child.kill(); reject(new Error('native-host.exe ping timed out')); }, 15000);
+    let buffer = Buffer.alloc(0);
+    child.stdout.on('data', chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE(0)) {
+        clearTimeout(timer); child.kill();
+        try { resolve(JSON.parse(buffer.subarray(4, 4 + buffer.readUInt32LE(0)).toString('utf8'))); }
+        catch (error) { reject(error); }
+      }
+    });
+    child.on('error', error => { clearTimeout(timer); reject(error); });
+    const body = Buffer.from(JSON.stringify({ action: 'ping', extensionVersion: '0.0.0' }));
+    const header = Buffer.alloc(4); header.writeUInt32LE(body.length);
+    child.stdin.end(Buffer.concat([header, body]));
+  });
+}
+
+async function main() {
+  if (process.platform !== 'win32') throw new Error('This verification only runs on Windows.');
+  const browserRoot = process.argv[2];
+  if (!browserRoot) throw new Error('Pass the packaged resources/browser directory.');
+  const repoRoot = path.join(__dirname, '..');
+  const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'));
+  const { prepareNativeHost, registerBrowser, NATIVE_HOST } = require(path.join(repoRoot, 'desktop', 'browser-registration.cjs'));
+
+  const manifest = JSON.parse(await fs.readFile(path.join(browserRoot, 'extension', 'manifest.json'), 'utf8'));
+  check(manifest.name === 'ST Download Manager Integration', `packaged extension name is "${manifest.name}"`);
+  check(manifest.version === pkg.version, `packaged extension version ${manifest.version} == package ${pkg.version}`);
+  const firefoxManifest = JSON.parse(await fs.readFile(path.join(browserRoot, 'extension', 'manifest.firefox.json'), 'utf8'));
+  check(firefoxManifest.name === manifest.name && firefoxManifest.version === pkg.version, 'packaged Firefox manifest name/version match');
+
+  const cs = await fs.readFile(path.join(browserRoot, 'integration', 'NativeHostLauncher.cs'));
+  check(!cs.includes(0x0d), 'packaged NativeHostLauncher.cs is LF (no CR bytes)');
+  check(nodeFs.existsSync(path.join(browserRoot, 'integration', 'native-host.exe')), 'packaged prebuilt native-host.exe exists');
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'st-integration-verify-'));
+  const registryKey = `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST}`;
+  try {
+    // 1) Prebuilt path: copy packaged browser folder like the app does into
+    //    userData/BrowserIntegration, prepare, register, ping the real exe.
+    const integrationRoot = path.join(root, 'BrowserIntegration');
+    await fs.cp(browserRoot, integrationRoot, { recursive: true });
+    await prepareNativeHost(integrationRoot, process.execPath);
+    const exe = path.join(integrationRoot, 'integration', 'native-host.exe');
+    check(nodeFs.existsSync(exe), 'prepareNativeHost succeeds with prebuilt native-host.exe');
+    await fs.writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'),
+      JSON.stringify({ executable: process.execPath, version: pkg.version, args: ['--browser-download'] }));
+    const reply = await pingNativeHost(exe);
+    check(reply.ok === true && reply.desktopVersion === pkg.version,
+      `native-host.exe answers ping with desktopVersion ${reply.desktopVersion}`);
+
+    const extensionId = 'a'.repeat(32);
+    const dataDirectory = path.join(root, 'data');
+    const registered = await registerBrowser({ browser: 'Chrome', extensionId }, { dataDirectory, integrationRoot });
+    const hostManifest = JSON.parse(await fs.readFile(registered.manifestPath, 'utf8'));
+    check(hostManifest.name === NATIVE_HOST && hostManifest.path === exe, 'native host manifest points at the packaged exe');
+    check(JSON.stringify(hostManifest.allowed_origins) === JSON.stringify([`chrome-extension://${extensionId}/`]),
+      'native host manifest allowed_origins registers the extension ID');
+    const registry = (await exec('reg.exe', ['QUERY', registryKey, '/ve'], { windowsHide: true })).stdout;
+    check(registry.includes(registered.manifestPath), 'Chrome registry key points at the native host manifest');
+
+    // 2) Runtime-compile path with a CRLF source copy (the v0.1.7 crash):
+    //    hash must pass and csc must produce a working exe.
+    const compileRoot = path.join(root, 'CompileCheck');
+    await fs.cp(browserRoot, compileRoot, { recursive: true });
+    const compileExe = path.join(compileRoot, 'integration', 'native-host.exe');
+    await fs.rm(compileExe, { force: true });
+    const csPath = path.join(compileRoot, 'integration', 'NativeHostLauncher.cs');
+    const lf = (await fs.readFile(csPath, 'utf8')).replace(/\r\n?/g, '\n');
+    await fs.writeFile(csPath, lf.replace(/\n/g, '\r\n'));
+    await prepareNativeHost(compileRoot, process.execPath);
+    check(nodeFs.existsSync(compileExe), 'runtime compile succeeds from a CRLF NativeHostLauncher.cs');
+    await fs.writeFile(path.join(compileRoot, 'integration', 'desktop-launch.json'),
+      JSON.stringify({ executable: process.execPath, version: pkg.version, args: ['--browser-download'] }));
+    const compileReply = await pingNativeHost(compileExe);
+    check(compileReply.ok === true && compileReply.desktopVersion === pkg.version,
+      'runtime-compiled native-host.exe answers ping');
+  } finally {
+    await exec('reg.exe', ['DELETE', registryKey, '/f'], { windowsHide: true }).catch(() => {});
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+  }
+  console.log('ALL WINDOWS INTEGRATION CHECKS PASSED');
+}
+main().catch(error => { console.error(error.message); process.exit(1); });

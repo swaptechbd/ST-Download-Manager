@@ -86,3 +86,24 @@ test('SABR handoff accepts only a bounded captured GoogleVideo session',()=>{
   assert.throws(()=>sanitizeRequest({action:'download',url,sabr:{...sabr,serverAbrStreamingUrl:'https://googlevideo.com.evil.test/videoplayback?sabr=1'}}));
   assert.throws(()=>sanitizeRequest({action:'download',url,sabr:{...sabr,audioItag:999}}));
 });
+
+test('ping reports the desktop version from disk without launching the app',async t=>{
+  const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
+  const {PassThrough}=require('node:stream');
+  const {runNativeHost,readDesktopVersion}=require('./native-host.cjs');
+  assert.deepEqual(sanitizeRequest({action:'ping'}),{action:'ping'});
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'native-ping-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const launchPath=path.join(root,'desktop-launch.json');
+  await fs.writeFile(launchPath,JSON.stringify({executable:'C:\\\\ST\\\\app.exe',version:'0.1.8',args:['--browser-download']}));
+  assert.equal(readDesktopVersion(launchPath),'0.1.8');
+  const input=new PassThrough(),output=new PassThrough(),chunks=[];
+  output.on('data',chunk=>chunks.push(chunk));
+  runNativeHost({input,output,launchPath,configPath:path.join(root,'missing-bridge.json')});
+  input.write(encodeMessage({action:'ping',extensionVersion:'0.1.7'}));
+  await new Promise(resolve=>setTimeout(resolve,50));
+  const body=Buffer.concat(chunks);
+  const reply=JSON.parse(body.subarray(4,4+body.readUInt32LE(0)).toString('utf8'));
+  assert.deepEqual(reply,{ok:true,desktopVersion:'0.1.8'});
+  input.end();
+});

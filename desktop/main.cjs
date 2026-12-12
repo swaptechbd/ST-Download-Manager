@@ -121,7 +121,7 @@ if (process.argv.includes('--native-host')) {
       engine = await new DownloadEngine({ dataDirectory: app.getPath('userData'), downloadDirectory: app.getPath('downloads') }).init();
       let desktopReady;
       const readyForDownloads = new Promise(resolve => { desktopReady = resolve; });
-      try { bridge = await startBridge(engine, { dataDirectory: app.getPath('userData'), onDownload: async payload => {
+      try { bridge = await startBridge(engine, { dataDirectory: app.getPath('userData'), version: app.getVersion(), onDownload: async payload => {
         await readyForDownloads;
         const reviewOnly = payload.startNow !== true && engine.settings.confirmBrowserDownloads;
         const ids = await engine.add({ ...payload, reviewOnly, reuseActive: true });
@@ -131,13 +131,18 @@ if (process.argv.includes('--native-host')) {
       catch (error) { dialog.showErrorBox('Browser connection unavailable', error.message); }
       const root = path.join(__dirname, '..');
       const appIconPath = path.join(root, 'assets', 'app-icon.png');
-      let integrationRoot = root;
+      let integrationRoot = app.isPackaged ? path.join(sharedDataDirectory, 'BrowserIntegration') : root;
+      let integrationError = '';
+      let connectedBrowsers = [], connectionError = '', integrationDialogOpen = false;
+      // Browser integration must never block startup (v0.1.7 crashed for every
+      // Windows user when prepareNativeHost threw). Any failure here degrades
+      // integration only; the app still opens and downloads still work.
+      const integrationSetup = await require('./browser-registration.cjs').attemptIntegrationSetup(async () => {
       if (app.isPackaged) {
         const fs = require('node:fs/promises');
-        integrationRoot = path.join(sharedDataDirectory, 'BrowserIntegration');
         await fs.mkdir(integrationRoot, { recursive: true });
         // Extensions must be real files on disk, not paths inside the application's ASAR.
-        await fs.cp(path.join(process.resourcesPath, 'browser', 'extension'), path.join(integrationRoot, 'extension'), { recursive: true });
+        await require('./resource-copy.cjs').updateExtensionFolder(path.join(process.resourcesPath, 'browser', 'extension'), path.join(integrationRoot, 'extension'));
         await fs.cp(path.join(process.resourcesPath, 'browser', 'integration'), path.join(integrationRoot, 'integration'), {
           recursive: true,
           // The native launcher may be running this very startup. Windows locks
@@ -153,15 +158,19 @@ if (process.argv.includes('--native-host')) {
         const fs = require('node:fs/promises');
         await fs.writeFile(path.join(integrationRoot, 'integration', 'native-host.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${app.getPath('exe').replaceAll('%', '%%')}" "%~dp0native-host.cjs"\r\n`);
       }
-      let connectedBrowsers = [], connectionError = '', integrationDialogOpen = false;
       await require('./browser-registration.cjs').prepareNativeHost(integrationRoot, app.getPath('exe'));
       // Keep the browser intent in the launch configuration as well as the
       // connector. This lets an upgraded desktop repair an older connector
       // before that connector has been replaced on disk.
-      await require('node:fs/promises').writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'), JSON.stringify({executable:app.getPath('exe'),args:app.isPackaged ? ['--browser-download'] : [root,'--browser-download']}));
+      await require('node:fs/promises').writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'), JSON.stringify({executable:app.getPath('exe'),version:app.getVersion(),args:app.isPackaged ? ['--browser-download'] : [root,'--browser-download']}));
+      });
+      if (!integrationSetup.ok) {
+        integrationError = integrationSetup.error; connectionError = integrationError;
+        dialog.showMessageBox({ type: 'warning', title: 'Browser integration unavailable', message: 'ST Download Manager started, but browser integration could not be set up.', detail: `${integrationError}\n\nDownloads in the app still work. You can retry from Browser Integration.` }).catch(() => {});
+      }
       const connectBrowsers = async () => {
-        try { connectedBrowsers = await require('./browser-registration.cjs').connectInstalledBrowsers({ dataDirectory: app.getPath('userData'), integrationRoot }); connectionError = ''; }
-        catch (error) { connectionError = error.message; }
+        try { connectedBrowsers = await require('./browser-registration.cjs').connectInstalledBrowsers({ dataDirectory: app.getPath('userData'), integrationRoot }); connectionError = integrationError; }
+        catch (error) { connectionError = integrationError ? `${integrationError} ${error.message}` : error.message; }
       };
       await connectBrowsers();
       // H10: only poll installed browsers while the integration dialog is open;
@@ -169,7 +178,7 @@ if (process.argv.includes('--native-host')) {
       const browserScan = setInterval(() => { if (integrationDialogOpen) connectBrowsers(); }, 15000);
       browserScan.unref();
       const integration = async () => { await connectBrowsers(); return integrationInfo(); };
-      const integrationInfo = () => ({ port: bridge?.port || null, connectedBrowsers, connectionError, extensionPath: path.join(integrationRoot, 'extension'), integrationPath: path.join(integrationRoot, 'integration'), packaged: app.isPackaged, executable: app.getPath('exe') });
+      const integrationInfo = () => ({ port: bridge?.port || null, connectedBrowsers, connectionError, extensionName: 'ST Download Manager Integration', extensionVersion: app.getVersion(), extensionPath: path.join(integrationRoot, 'extension'), integrationPath: path.join(integrationRoot, 'integration'), packaged: app.isPackaged, executable: app.getPath('exe') });
       const snapshot = () => ({ ...engine.snapshot(), version: app.getVersion(), integration: integrationInfo() });
       // C1+C2: one updater only — desktop/updater.cjs. electron-updater is not
       // installed, so the safe hand-rolled controller is the live path; if the

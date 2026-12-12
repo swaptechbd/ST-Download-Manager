@@ -22,7 +22,7 @@ test('request header filtering rejects injection and caller-controlled transport
   for (const name of ['referer', 'cookie', 'authorization', 'origin', 'user-agent', 'accept']) {
     for (const injected of ['safe\rInjected: yes', 'safe\nInjected: yes']) {
       const filtered = cleanHeaders({ [name]: injected });
-      if (name === 'user-agent') assert.equal(filtered[name], 'AwesomeDownloader/0.1');
+      if (name === 'user-agent') assert.equal(filtered[name], 'STDownloadManager/0.1');
       else assert.equal(filtered[name], undefined, `${name} must reject CR and LF`);
     }
   }

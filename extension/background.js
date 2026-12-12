@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.7';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.8';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
@@ -152,17 +152,46 @@ async function discoverHls(tabId,url) {
     if(hlsSeen.get(tabId)===seen)await remember(tabId,variants.map(item=>({...item,title})));
   } catch {} finally {clearTimeout(timer);hlsActive--;}
 }
+// Self-update: the desktop app overwrites the extension folder it shipped
+// (BrowserIntegration/extension) on every start. If the desktop is newer
+// than this running copy, reload once so the browser picks up the new files
+// — the user never has to reload/remove/load-unpacked manually. The attempt
+// is remembered per desktop version, so if the files did not actually change
+// (e.g. a store install, or another folder) it never reload-loops.
+function compareVersions(a, b) {
+  const pa = String(a || '').split('.').map(Number), pb = String(b || '').split('.').map(Number);
+  for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+async function maybeReloadForDesktop(desktopVersion) {
+  try {
+    if (!desktopVersion || compareVersions(desktopVersion, EXTENSION_VERSION) <= 0) {
+      if (desktopVersion) await api.storage.local.remove('extensionReloadAttemptedFor').catch(() => {});
+      return false;
+    }
+    const { extensionReloadAttemptedFor } = await api.storage.local.get('extensionReloadAttemptedFor');
+    if (extensionReloadAttemptedFor === desktopVersion) return false;
+    await api.storage.local.set({ extensionReloadAttemptedFor: desktopVersion });
+    api.runtime.reload();
+    return true;
+  } catch { return false; }
+}
+async function checkDesktopVersion() {
+  try { const result = await nativeSend({ action: 'ping' }); await maybeReloadForDesktop(result?.desktopVersion); }
+  catch { /* Desktop not installed/running yet — nothing to update to. */ }
+}
 function nativeSend(payload) {
   // H14: extensionVersion rides on every native message.
   const message={...payload,extensionVersion:EXTENSION_VERSION};
   return new Promise((resolve, reject) => {
     // Chrome callbacks retain useful runtime.lastError diagnostics.
+    const accept = result => { if (payload.action !== 'ping') maybeReloadForDesktop(result?.desktopVersion); return result; };
     if (!globalThis.browser) chrome.runtime.sendNativeMessage(HOST, message, result => {
       if (chrome.runtime.lastError) reject(new Error(friendlyError(chrome.runtime.lastError.message)));
       else if (!result?.ok) reject(new Error(friendlyError(result?.error) || 'The desktop app did not accept this download.'));
-      else resolve(result);
+      else resolve(accept(result));
     });
-    else browser.runtime.sendNativeMessage(HOST, message).then(result => result?.ok ? resolve(result) : reject(new Error(friendlyError(result?.error) || 'Desktop rejected download.')), error => reject(new Error(friendlyError(error?.message) || String(error))));
+    else browser.runtime.sendNativeMessage(HOST, message).then(result => result?.ok ? resolve(accept(result)) : reject(new Error(friendlyError(result?.error) || 'Desktop rejected download.')), error => reject(new Error(friendlyError(error?.message) || String(error))));
   });
 }
 async function enqueue(item, tabId) {
@@ -250,7 +279,9 @@ api.tabs.onUpdated.addListener((tabId, change) => { if (change.status === 'loadi
   // L12: the OK/! badge belongs to the old page — clear it when navigation starts.
   api.action.setBadgeText?.({tabId, text: ''})?.catch?.(()=>{});
   updateCache(map => { delete map[tabId]; }).catch(() => {});} });
+api.runtime.onStartup?.addListener(() => { checkDesktopVersion(); });
 api.runtime.onInstalled.addListener(async () => {
+  checkDesktopVersion();
   try {
     const current=await api.storage.local.get('interceptDownloads');
     // M16: the popup says interception is off by default — install that way.

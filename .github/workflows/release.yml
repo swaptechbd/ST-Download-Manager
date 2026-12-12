@@ -27,7 +27,21 @@ jobs:
       - name: Ensure Electron Binary is Downloaded
         run: node node_modules/electron/install.js
       - run: npm test
+      - name: Compile native host (ship prebuilt, no runtime compile)
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          & $csc /nologo /target:exe /out:integration\native-host.exe integration\NativeHostLauncher.cs
+          if ($LASTEXITCODE -ne 0) { throw "Native host compile failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path integration\native-host.exe)) { throw 'integration/native-host.exe was not produced' }
+          $manifest = Get-Content extension\manifest.json -Raw | ConvertFrom-Json
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($manifest.name -ne 'ST Download Manager Integration') { throw "Extension name is '$($manifest.name)'" }
+          if ($manifest.version -ne $pkg.version) { throw "Extension version $($manifest.version) != package $($pkg.version)" }
       - run: npm run dist
+      - name: Verify packaged browser integration end to end
+        run: node scripts/verify-windows-integration.cjs release/win-unpacked/resources/browser
       - run: npm run dist:portable
       - name: Create SHA-256 file
         shell: powershell

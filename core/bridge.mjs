@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {youtubeFormats} from './youtube.mjs';
 
-export async function startBridge(engine, { dataDirectory, port = 17843, onDownload } = {}) {
+export async function startBridge(engine, { dataDirectory, port = 17843, onDownload, version = '0.1.0' } = {}) {
   const token = randomBytes(32).toString('hex');
   const server = http.createServer(async (req, res) => {
     const answer = (status, data) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(data)); };
@@ -13,7 +13,7 @@ export async function startBridge(engine, { dataDirectory, port = 17843, onDownl
     const auth = Buffer.from(req.headers.authorization || '');
     const expected = Buffer.from(`Bearer ${token}`);
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) return answer(401, { error: 'Unauthorized.' });
-    if (req.method === 'GET' && req.url === '/health') return answer(200, { ok: true, version: '0.1.0' });
+    if (req.method === 'GET' && req.url === '/health') return answer(200, { ok: true, version });
     if (req.method !== 'POST' || !['/downloads','/formats'].includes(req.url)) return answer(404, { error: 'Not found.' });
     if (!String(req.headers['content-type']).startsWith('application/json')) return answer(415, { error: 'JSON required.' });
     let size = 0;

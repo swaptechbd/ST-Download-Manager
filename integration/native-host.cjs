@@ -77,6 +77,7 @@ function sanitizeSabr(value,downloadUrl) {
   return {videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig,clientInfo,formats,videoItag,audioItag,requestBody};
 }
 function sanitizeRequest(message) {
+  if (message?.action === 'ping') return { action: 'ping' };
   if (!message || !['download','formats'].includes(message.action)) throw new Error('Unsupported native action.');
   const result = {url:validateUrl(message.url)};
   if(message.action==='formats') {
@@ -131,7 +132,20 @@ function submitDownload(payload, config) {
     request.on('error',reject); request.end(body);
   });
 }
-function runNativeHost({input=process.stdin,output=process.stdout,configPath}={}) {
+// Desktop version for the extension's self-update check: written by the app
+// into desktop-launch.json on every start; package.json covers dev layout.
+function readDesktopVersion(launchPath = path.join(__dirname, 'desktop-launch.json')) {
+  try {
+    const version = JSON.parse(fs.readFileSync(launchPath, 'utf8')).version;
+    if (typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version)) return version;
+  } catch { /* fall through */ }
+  try {
+    const version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+    if (typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version)) return version;
+  } catch { /* unknown */ }
+  return null;
+}
+function runNativeHost({input=process.stdin,output=process.stdout,configPath,launchPath}={}) {
   const decoder = new MessageDecoder();
   let chain=Promise.resolve(), pendingCount=0;
   decoder.on('data', message => {
@@ -140,6 +154,11 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath}={}
     chain=chain.then(async()=> {
       try {
         const payload = sanitizeRequest(message);
+        // Ping answers from disk only — it must not launch the desktop app.
+        if (payload.action === 'ping') {
+          output.write(encodeMessage({ ok: true, desktopVersion: readDesktopVersion(launchPath) }));
+          return;
+        }
         let result;
         try { result = await submitDownload(payload,readBridge(configPath)); }
         catch (error) {
@@ -157,7 +176,7 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath}={}
           }
           if (!result) throw new Error('The download manager could not start. Open it once and try again.');
         }
-        output.write(encodeMessage(result));
+        output.write(encodeMessage({ ...result, desktopVersion: readDesktopVersion(launchPath) }));
       }
       catch(error) { output.write(encodeMessage({ok:false,error:error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'Start ST Download Manager before sending downloads.' : error.message})); }
       finally { pendingCount--; }
@@ -168,4 +187,4 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath}={}
   return decoder;
 }
 if (require.main === module) runNativeHost();
-module.exports={MessageDecoder,encodeMessage,sanitizeRequest,readBridge,submitDownload,runNativeHost};
+module.exports={MessageDecoder,encodeMessage,sanitizeRequest,readBridge,submitDownload,runNativeHost,readDesktopVersion};

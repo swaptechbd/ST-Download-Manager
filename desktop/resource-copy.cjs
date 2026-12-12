@@ -9,4 +9,12 @@ async function copyIfChanged(source, destination) {
     throw error;
   }
 }
-module.exports = { copyIfChanged };
+// The extension folder Chrome loaded from (userData/BrowserIntegration/
+// extension) is updated in place on every app start: new desktop version ->
+// new extension files in the same folder, so the installed extension can
+// reload into the new version without being loaded again manually.
+async function updateExtensionFolder(source, destination) {
+  await fs.mkdir(destination, { recursive: true });
+  await fs.cp(source, destination, { recursive: true, force: true });
+}
+module.exports = { copyIfChanged, updateExtensionFolder };

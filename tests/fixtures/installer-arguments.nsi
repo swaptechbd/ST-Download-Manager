@@ -9,7 +9,7 @@ Section
   ClearErrors
   ${GetOptions} $0 "/owner=" $1
   ${If} ${Errors}
-  ${OrIf} $1 != "C:\Program Files\Awesome Downloader"
+  ${OrIf} $1 != "C:\Program Files\ST Download Manager"
     SetErrorLevel 2
   ${Else}
     SetErrorLevel 0

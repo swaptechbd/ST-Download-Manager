@@ -6,7 +6,7 @@
 ; ShellExecuteEx process handle, wait, read its exit status, and close it.
 ; launchError is separate from exitCode: a cancelled UAC prompt is not a
 ; helper failure. Preserve callers' registers (apart from the two outputs).
-!macro AwesomeShellExecResult verb executable arguments exitCode launchError
+!macro STShellExecResult verb executable arguments exitCode launchError
   System::Store S
   StrCpy $2 0
   StrCpy $3 0

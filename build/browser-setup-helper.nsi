@@ -1,7 +1,7 @@
 Unicode true
 !include LogicLib.nsh
 !include FileFunc.nsh
-Name "Awesome Downloader browser setup"
+Name "ST Download Manager browser setup"
 OutFile "${OUTPUT_FILE}"
 RequestExecutionLevel admin
 SilentInstall silent
