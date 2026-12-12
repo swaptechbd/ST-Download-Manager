@@ -106,11 +106,33 @@ function sanitizeRequest(message) {
   // Unknown headers and filesystem paths are never forwarded.
   return result;
 }
-function readBridge(configPath) {
-  const file = configPath || path.join(require('node:os').homedir(), '.ST Download Manager', 'bridge.json');
-  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 || typeof config.token !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(config.token)) throw new Error('Desktop bridge configuration is invalid.');
-  return config;
+// The desktop writes bridge.json in its userData folder
+// (%APPDATA%\ST Download Manager on Windows) and records that exact path in
+// desktop-launch.json next to this file. Older builds expected it under
+// ~/.ST Download Manager, which the app no longer writes — that mismatch
+// meant the native host could never reach the running desktop. Try, in
+// order: explicit path, desktop-launch.json, %APPDATA%, legacy home folder.
+function bridgeConfigCandidates(configPath, launchPath = path.join(__dirname, 'desktop-launch.json')) {
+  const candidates = [];
+  if (configPath) candidates.push(configPath);
+  try {
+    const recorded = JSON.parse(fs.readFileSync(launchPath, 'utf8')).bridgeConfigPath;
+    if (typeof recorded === 'string' && path.isAbsolute(recorded)) candidates.push(recorded);
+  } catch { /* no launch file yet */ }
+  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'ST Download Manager', 'bridge.json'));
+  candidates.push(path.join(require('node:os').homedir(), '.ST Download Manager', 'bridge.json'));
+  return [...new Set(candidates)];
+}
+function readBridge(configPath, launchPath) {
+  let lastError;
+  for (const file of bridgeConfigCandidates(configPath, launchPath)) {
+    try {
+      const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 || typeof config.token !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(config.token)) throw new Error('Desktop bridge configuration is invalid.');
+      return config;
+    } catch (error) { lastError = error; if (error.code !== 'ENOENT') throw error; }
+  }
+  throw lastError;
 }
 function submitDownload(payload, config) {
   return new Promise((resolve, reject) => {
@@ -160,7 +182,7 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath,lau
           return;
         }
         let result;
-        try { result = await submitDownload(payload,readBridge(configPath)); }
+        try { result = await submitDownload(payload,readBridge(configPath,launchPath)); }
         catch (error) {
           if (!['ENOENT','ECONNREFUSED'].includes(error.code)) throw error;
           const launch = JSON.parse(fs.readFileSync(path.join(__dirname,'desktop-launch.json'),'utf8'));
@@ -171,7 +193,7 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath,lau
           child.on('error',()=>{}); child.unref();
           for (let i=0;i<40;i++) {
             await new Promise(resolve=>setTimeout(resolve,250));
-            try { result=await submitDownload(payload,readBridge(configPath)); break; }
+            try { result=await submitDownload(payload,readBridge(configPath,launchPath)); break; }
             catch (retry) { if (!['ENOENT','ECONNREFUSED'].includes(retry.code)) throw retry; }
           }
           if (!result) throw new Error('The download manager could not start. Open it once and try again.');
@@ -187,4 +209,4 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath,lau
   return decoder;
 }
 if (require.main === module) runNativeHost();
-module.exports={MessageDecoder,encodeMessage,sanitizeRequest,readBridge,submitDownload,runNativeHost,readDesktopVersion};
+module.exports={MessageDecoder,encodeMessage,sanitizeRequest,readBridge,bridgeConfigCandidates,submitDownload,runNativeHost,readDesktopVersion};

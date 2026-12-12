@@ -107,3 +107,22 @@ test('ping reports the desktop version from disk without launching the app',asyn
   assert.deepEqual(reply,{ok:true,desktopVersion:'0.1.8'});
   input.end();
 });
+
+test('bridge config is found where the desktop actually writes it',async t=>{
+  const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'bridge-location-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const config={port:17843,token:'test-token-with-at-least-twenty-characters'};
+  // desktop-launch.json records the exact userData bridge.json path.
+  const userData=path.join(root,'AppData','Roaming','ST Download Manager');
+  await fs.mkdir(userData,{recursive:true});
+  await fs.writeFile(path.join(userData,'bridge.json'),JSON.stringify(config));
+  const launchPath=path.join(root,'desktop-launch.json');
+  await fs.writeFile(launchPath,JSON.stringify({executable:'C:\\\\app.exe',version:'0.1.8',bridgeConfigPath:path.join(userData,'bridge.json'),args:['--browser-download']}));
+  assert.deepEqual(readBridge(undefined,launchPath),config);
+  // Without a launch file, %APPDATA% is tried before the legacy home folder.
+  const previous=process.env.APPDATA;
+  process.env.APPDATA=path.join(root,'AppData','Roaming');
+  t.after(()=>{ if(previous===undefined)delete process.env.APPDATA; else process.env.APPDATA=previous; });
+  assert.deepEqual(readBridge(undefined,path.join(root,'missing-launch.json')),config);
+});

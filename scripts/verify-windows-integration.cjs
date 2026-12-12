@@ -63,6 +63,37 @@ async function main() {
     check(nodeFs.existsSync(exe), 'prepareNativeHost succeeds with prebuilt native-host.exe');
     await fs.writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'),
       JSON.stringify({ executable: process.execPath, version: pkg.version, args: ['--browser-download'] }));
+    // Real flow: extension message -> native-host.exe -> native-host.cjs ->
+    // bridge.json (recorded in desktop-launch.json) -> desktop bridge HTTP.
+    const { startBridge } = await import(require('node:url').pathToFileURL(path.join(repoRoot, 'core', 'bridge.mjs')).href);
+    const bridgeData = path.join(root, 'userData');
+    let received = null;
+    const bridge = await startBridge({ add: async () => ['unused'] }, {
+      dataDirectory: bridgeData, port: 0, version: pkg.version,
+      onDownload: async payload => { received = payload; return ['verify-download-id']; }
+    });
+    try {
+      await fs.writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'),
+        JSON.stringify({ executable: process.execPath, version: pkg.version, bridgeConfigPath: path.join(bridgeData, 'bridge.json'), args: ['--browser-download'] }));
+      const downloadReply = await new Promise((resolve, reject) => {
+        const child = spawn(exe, [], { windowsHide: true });
+        const timer = setTimeout(() => { child.kill(); reject(new Error('native-host.exe download timed out')); }, 20000);
+        let buffer = Buffer.alloc(0);
+        child.stdout.on('data', chunk => {
+          buffer = Buffer.concat([buffer, chunk]);
+          if (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE(0)) {
+            clearTimeout(timer); child.kill();
+            try { resolve(JSON.parse(buffer.subarray(4, 4 + buffer.readUInt32LE(0)).toString('utf8'))); } catch (e) { reject(e); }
+          }
+        });
+        child.on('error', e => { clearTimeout(timer); reject(e); });
+        const body = Buffer.from(JSON.stringify({ action: 'download', url: 'https://example.com/verify.zip', extensionVersion: pkg.version }));
+        const header = Buffer.alloc(4); header.writeUInt32LE(body.length);
+        child.stdin.end(Buffer.concat([header, body]));
+      });
+      check(downloadReply.ok === true && downloadReply.id === 'verify-download-id' && received?.url === 'https://example.com/verify.zip',
+        'extension download message reaches the desktop bridge through native-host.exe');
+    } finally { await bridge.close(); }
     const reply = await pingNativeHost(exe);
     check(reply.ok === true && reply.desktopVersion === pkg.version,
       `native-host.exe answers ping with desktopVersion ${reply.desktopVersion}`);

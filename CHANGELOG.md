@@ -13,6 +13,11 @@ Hotfix: v0.1.7 would not start on Windows.
   now pinned to LF in `.gitattributes`, the hash check normalizes line
   endings, and CI compiles and ships a prebuilt `native-host.exe` so no
   runtime compile is needed.
+- **Native host can reach the desktop again:** the app writes `bridge.json`
+  in its userData folder, but the native host looked for it under
+  `~/.ST Download Manager`, so extension downloads never reached the running
+  app. The app now records the exact bridge path in `desktop-launch.json`
+  and the native host tries that, then `%APPDATA%`, then the legacy folder.
 - **Integration failure no longer blocks startup:** if browser-integration
   setup fails for any reason, the app still opens with a warning and
   downloads keep working; integration stays degraded until it succeeds.

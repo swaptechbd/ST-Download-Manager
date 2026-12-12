@@ -162,7 +162,7 @@ if (process.argv.includes('--native-host')) {
       // Keep the browser intent in the launch configuration as well as the
       // connector. This lets an upgraded desktop repair an older connector
       // before that connector has been replaced on disk.
-      await require('node:fs/promises').writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'), JSON.stringify({executable:app.getPath('exe'),version:app.getVersion(),args:app.isPackaged ? ['--browser-download'] : [root,'--browser-download']}));
+      await require('node:fs/promises').writeFile(path.join(integrationRoot, 'integration', 'desktop-launch.json'), JSON.stringify({executable:app.getPath('exe'),version:app.getVersion(),bridgeConfigPath:path.join(sharedDataDirectory,'bridge.json'),args:app.isPackaged ? ['--browser-download'] : [root,'--browser-download']}));
       });
       if (!integrationSetup.ok) {
         integrationError = integrationSetup.error; connectionError = integrationError;
