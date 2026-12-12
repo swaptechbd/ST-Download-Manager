@@ -26,16 +26,32 @@ function publishedState(settings, removed = []) {
 }
 
 async function readProfile(profile) {
-  let settings = {}, removed = [];
+  let settings = {}, removed = [], readable = false, complete = true, found = false;
   for (const file of ['Preferences', 'Secure Preferences']) {
+    let raw;
+    try { raw = await fs.readFile(path.join(profile, file), 'utf8'); }
+    catch (error) {
+      // A missing file is normal (not every profile has both); any other
+      // failure means this scan cannot prove what is installed here.
+      if (error.code !== 'ENOENT') complete = false;
+      continue;
+    }
+    found = true;
     try {
-      const extensions = JSON.parse(await fs.readFile(path.join(profile, file), 'utf8')).extensions || {};
+      const extensions = JSON.parse(raw).extensions || {};
+      readable = true;
       // Secure Preferences takes precedence, including empty removal tombstones.
       settings = { ...settings, ...extensions.settings };
       if (Array.isArray(extensions.external_uninstalls)) removed.push(...extensions.external_uninstalls);
-    } catch { /* A running browser can replace its preference files between reads. */ }
+    } catch {
+      // A running browser can replace its preference files between reads, so
+      // an unparseable file makes the scan inconclusive, never proof of
+      // uninstall.
+      complete = false;
+    }
   }
-  return { settings, state: publishedState(settings, removed) };
+  if (!found) complete = false;
+  return { settings, removed, readable, complete, found, state: publishedState(settings, removed) };
 }
 
 module.exports = { disabled, publishedState, readProfile };

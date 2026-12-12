@@ -39,7 +39,8 @@ async function main() {
   if (!browserRoot) throw new Error('Pass the packaged resources/browser directory.');
   const repoRoot = path.join(__dirname, '..');
   const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'));
-  const { prepareNativeHost, registerBrowser, NATIVE_HOST } = require(path.join(repoRoot, 'desktop', 'browser-registration.cjs'));
+  const { prepareNativeHost, registerBrowser, connectInstalledBrowsers, NATIVE_HOST } = require(path.join(repoRoot, 'desktop', 'browser-registration.cjs'));
+  const { selectSetupAsset, lookupSha256, parseSha256Sums } = require(path.join(repoRoot, 'desktop', 'updater.cjs'));
 
   const manifest = JSON.parse(await fs.readFile(path.join(browserRoot, 'extension', 'manifest.json'), 'utf8'));
   check(manifest.name === 'ST Download Manager Integration', `packaged extension name is "${manifest.name}"`);
@@ -112,6 +113,63 @@ async function main() {
       'native host manifest allowed_origins registers the extension ID');
     const registry = (await exec('reg.exe', ['QUERY', registryKey, '/ve'], { windowsHide: true })).stdout;
     check(registry.includes(registered.manifestPath), 'Chrome registry key points at the native host manifest');
+
+
+    // 1b) Chrome+Opera shared manifest (the "forbidden" bug): an Opera folder
+    //     without the extension must not wipe Chrome's ID from Chrome.json,
+    //     and different Chrome/Opera IDs must both stay allow-listed. This is
+    //     the chain that lets a browser download reach the native host
+    //     instead of being kept in the browser.
+    const scanData = path.join(root, 'scanData');
+    const fakeLocal = path.join(root, 'fakeLocal');
+    const fakeRoaming = path.join(root, 'fakeRoaming');
+    const stManifest = { name: 'ST Download Manager Integration', version: pkg.version, description: 'Send links to ST Download Manager for Windows.', permissions: ['nativeMessaging'], background: { service_worker: 'background.js' } };
+    const chromeProfile = path.join(fakeLocal, 'Google', 'Chrome', 'User Data', 'Default');
+    await fs.mkdir(chromeProfile, { recursive: true });
+    const chromeExtId = 'a'.repeat(32);
+    await fs.writeFile(path.join(chromeProfile, 'Secure Preferences'),
+      JSON.stringify({ extensions: { settings: { [chromeExtId]: { manifest: stManifest, state: 1 } } } }));
+    const operaProfile = path.join(fakeRoaming, 'Opera Software', 'Opera Stable');
+    await fs.mkdir(operaProfile, { recursive: true });
+    await fs.writeFile(path.join(operaProfile, 'Preferences'), JSON.stringify({ extensions: { settings: {} } }));
+    const scan1 = await connectInstalledBrowsers(
+      { dataDirectory: scanData, integrationRoot, localAppData: fakeLocal, roamingAppData: fakeRoaming },
+      { includeSetupState: true });
+    const chromeResult = scan1.find(r => r.browser === 'Chrome');
+    check(chromeResult?.connected === true && chromeResult.extensionId === chromeExtId,
+      'Chrome connected with its real extension ID while Opera folder exists without the extension');
+    let sharedManifest = JSON.parse(await fs.readFile(path.join(scanData, 'NativeMessaging', 'Chrome.json'), 'utf8'));
+    check(sharedManifest.allowed_origins.includes(`chrome-extension://${chromeExtId}/`),
+      'shared Chrome.json keeps Chrome ID after Opera scan (no native-host forbidden)');
+    const operaExtId = 'b'.repeat(32);
+    await fs.writeFile(path.join(operaProfile, 'Preferences'),
+      JSON.stringify({ extensions: { settings: { [operaExtId]: { manifest: stManifest, state: 1 } } } }));
+    const scan2 = await connectInstalledBrowsers(
+      { dataDirectory: scanData, integrationRoot, localAppData: fakeLocal, roamingAppData: fakeRoaming },
+      { includeSetupState: true });
+    sharedManifest = JSON.parse(await fs.readFile(path.join(scanData, 'NativeMessaging', 'Chrome.json'), 'utf8'));
+    check(scan2.find(r => r.browser === 'Opera')?.extensionId === operaExtId
+      && sharedManifest.allowed_origins.includes(`chrome-extension://${chromeExtId}/`)
+      && sharedManifest.allowed_origins.includes(`chrome-extension://${operaExtId}/`),
+      'Chrome and Opera extension IDs both stay allow-listed (union)');
+
+    // 1c) Update asset naming: dotted artifact names, Setup sorts before the
+    //     portable exe (legacy v0.1.8 updater picks the first .exe), and the
+    //     SHA256SUMS entry name matches the GitHub asset name exactly.
+    const setupName = pkg.build.nsis.artifactName;
+    const portableName = pkg.build.portable.artifactName.replace('${version}', pkg.version);
+    check(!setupName.includes(' ') && !portableName.includes(' '), 'release artifact names are dotted (no spaces)');
+    const assetNames = ['SHA256SUMS.txt', setupName, portableName].sort();
+    check(assetNames.find(name => /\.exe$/i.test(name)) === setupName,
+      'first .exe in release asset order is the Setup installer (legacy updater transition)');
+    check(selectSetupAsset(assetNames.map(name => ({ name, browser_download_url: `https://example.com/${name}` })))?.name === setupName,
+      'updater selects the Setup installer, never the portable exe');
+    const fakeHash = 'c'.repeat(64);
+    const sums = parseSha256Sums(`${fakeHash}  ${setupName}\n`);
+    check(sums.get(setupName) === fakeHash && lookupSha256(sums, setupName) === fakeHash,
+      'SHA256SUMS entry name matches the Setup asset name exactly');
+    check(background.includes('downloads.onCreated') && background.includes('downloads.pause') && background.includes('downloads.cancel') && background.includes('downloads.resume'),
+      'packaged extension pauses, hands off, cancels browser download, resumes only on failure');
 
     // 2) Runtime-compile path with a CRLF source copy (the v0.1.7 crash):
     //    hash must pass and csc must produce a working exe.

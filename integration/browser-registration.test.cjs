@@ -4,6 +4,7 @@ const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
 const {BROWSERS,browserSpec,connectInstalledBrowsers,FIREFOX_ADDON_ID}=require('../desktop/browser-registration.cjs');
+const summary=results=>results.map(({browser,connected,profiles,setupState})=>setupState?{browser,connected,profiles,setupState}:{browser,connected,profiles});
 
 test('supported browsers use distinct native-host roots except Opera Chrome compatibility',()=>{
   assert.equal(browserSpec('Chrome').registry,'Google\\Chrome');
@@ -45,7 +46,7 @@ test('published extension is discovered with relative Chrome paths but disabled 
   const scan=()=>connectInstalledBrowsers({dataDirectory:path.join(root,'data'),integrationRoot,localAppData:local},{register:async input=>calls.push(input)});
   const write=entry=>fs.writeFile(path.join(profile,'Preferences'),JSON.stringify({extensions:{settings:{[EXTENSION_ID]:entry}}}));
   await write({path:EXTENSION_ID+'/0.1.1_0',state:1});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:true,profiles:1}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Chrome',extensionId:EXTENSION_ID}]);
   for(const entry of [{path:EXTENSION_ID+'/0.1.1_0',state:0},{path:EXTENSION_ID+'/0.1.1_0',state:1,disable_reasons:[1]},{path:path.join(integrationRoot,'extension'),state:0},{path:EXTENSION_ID+'/0.1.1_0',state:1,disable_reasons:1}]){
     await write(entry);assert.deepEqual(await scan(),[]);
@@ -62,11 +63,11 @@ test('Firefox add-on discovery registers its fixed native messaging identity',as
   await fs.writeFile(path.join(profile,'extensions.json'),JSON.stringify({addons:[{id:FIREFOX_ADDON_ID,active:true,appDisabled:false}]}));
   const calls=[];
   const result=await connectInstalledBrowsers({dataDirectory:path.join(root,'data'),integrationRoot,localAppData:path.join(root,'local'),roamingAppData:path.join(root,'roaming')},{register:async input=>{calls.push(input);return {manifestPath:'unused'};}});
-  assert.deepEqual(result,[{browser:'Firefox',connected:true,profiles:1}]);
+  assert.deepEqual(summary(result),[{browser:'Firefox',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Firefox',extensionId:FIREFOX_ADDON_ID}]);
 });
 
-test('rescan rewrites allowed_origins to exactly the installed extensions (H16)',async t=>{
+test('rescan keeps allow-listed IDs without proof of uninstall (no forbidden by pruning)',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'awesome-prune-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const integrationRoot=path.join(root,'app'),local=path.join(root,'local'),dataDirectory=path.join(root,'data');
@@ -81,9 +82,13 @@ test('rescan rewrites allowed_origins to exactly the installed extensions (H16)'
   await fs.writeFile(path.join(folder,'Chrome.json'),JSON.stringify({name:'com.swaptech.stdownloadmanager',allowed_origins:[`chrome-extension://${stale}/`,`chrome-extension://${EXTENSION_ID}/`]},null,2));
   const calls=[];
   const result=await connectInstalledBrowsers({dataDirectory,integrationRoot,localAppData:local},{register:async input=>calls.push(input)});
-  assert.deepEqual(result,[{browser:'Chrome',connected:true,profiles:1}]);
+  assert.deepEqual(summary(result),[{browser:'Chrome',connected:true,profiles:1}]);
   const manifest=JSON.parse(await fs.readFile(path.join(folder,'Chrome.json'),'utf8'));
-  assert.deepEqual(manifest.allowed_origins,[`chrome-extension://${EXTENSION_ID}/`]);
+  // The stale ID has no uninstall tombstone, so it is kept: removing IDs on
+  // an inconclusive scan is what caused "native messaging host is forbidden".
+  assert.ok(manifest.allowed_origins.includes(`chrome-extension://${EXTENSION_ID}/`));
+  assert.ok(manifest.allowed_origins.includes(`chrome-extension://${stale}/`));
+  assert.equal(result[0].extensionId,EXTENSION_ID);
 });
 
 test('unpacked extension connects on ST identity, not byte-identical files',async t=>{
@@ -111,7 +116,7 @@ test('unpacked extension connects on ST identity, not byte-identical files',asyn
   assert.deepEqual(await scan(),[]);
   assert.deepEqual(calls,[]);
   const goodId=await writeUnpacked(shippedBackground);
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:true,profiles:1}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Chrome',extensionId:goodId}]);
 });
 
@@ -128,7 +133,7 @@ test('modern store installs connect without a legacy state field and one connect
   }
   const calls=[];
   const result=await connectInstalledBrowsers({dataDirectory:path.join(root,'data'),integrationRoot,localAppData:local},{register:async input=>calls.push(input),includeSetupState:true});
-  assert.deepEqual(result,[{browser:'Chrome',connected:true,profiles:1},{browser:'Edge',connected:false,profiles:0,setupState:'approval'},{browser:'Brave',connected:false,profiles:0,setupState:'disabled'}]);
+  assert.deepEqual(summary(result),[{browser:'Chrome',connected:true,profiles:1},{browser:'Edge',connected:false,profiles:0,setupState:'approval'},{browser:'Brave',connected:false,profiles:0,setupState:'disabled'}]);
   assert.deepEqual(calls,[{browser:'Chrome',extensionId:EXTENSION_ID}]);
 });
 
@@ -145,7 +150,7 @@ test('removed extension tombstone overrides stale enabled preferences without mo
   await fs.writeFile(path.join(profile,'Secure Preferences'),secure);
   const calls=[];
   const result=await connectInstalledBrowsers({dataDirectory:path.join(root,'data'),integrationRoot,localAppData:local},{register:async input=>calls.push(input),includeSetupState:true});
-  assert.deepEqual(result,[{browser:'Chrome',connected:false,profiles:0,setupState:'removed'}]);
+  assert.deepEqual(summary(result),[{browser:'Chrome',connected:false,profiles:0,setupState:'removed'}]);
   assert.deepEqual(calls,[]);
   assert.equal(await fs.readFile(path.join(profile,'Preferences'),'utf8'),regular);
   assert.equal(await fs.readFile(path.join(profile,'Secure Preferences'),'utf8'),secure);
@@ -212,13 +217,13 @@ test('already-installed ST extension auto-matches at any version or folder; old-
   await fs.writeFile(path.join(elsewhere,'background.js'),`// older build\nchrome.runtime.connectNative('com.swaptech.stdownloadmanager');\n`);
   const oldId='g'.repeat(32);
   await writeSettings({[oldId]:{path:elsewhere,state:1}});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:true,profiles:1}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Chrome',extensionId:oldId}]);
 
   // Store install already present under the ST name (profile manifest only).
   calls.length=0;
   await writeSettings({[EXTENSION_ID]:{path:EXTENSION_ID+'/0.1.1_0',manifest:stManifest}});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:true,profiles:1}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Chrome',extensionId:EXTENSION_ID}]);
 
   // Old pre-rename extension: never auto-matched, setup stays 'missing' so
@@ -226,14 +231,14 @@ test('already-installed ST extension auto-matches at any version or folder; old-
   calls.length=0;
   const oldNameManifest={...stManifest,name:'Awesome Downloader Integration',description:'Send links to Awesome Downloader for Windows.'};
   await writeSettings({[EXTENSION_ID]:{path:EXTENSION_ID+'/0.1.1_0',manifest:oldNameManifest}});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
   assert.deepEqual(calls,[]);
   const legacy=path.join(root,'legacy');
   await fs.mkdir(legacy,{recursive:true});
   await fs.writeFile(path.join(legacy,'manifest.json'),JSON.stringify(oldNameManifest));
   await fs.writeFile(path.join(legacy,'background.js'),`chrome.runtime.connectNative('com.swaptech.stdownloadmanager');\n`);
   await writeSettings({['h'.repeat(32)]:{path:legacy,state:1}});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
   assert.deepEqual(calls,[]);
 
   // Same name but missing the known markers: not trusted.
@@ -242,12 +247,12 @@ test('already-installed ST extension auto-matches at any version or folder; old-
   await fs.writeFile(path.join(impostor,'manifest.json'),JSON.stringify({name:'ST Download Manager Integration',version:'9.9.9',background:{service_worker:'background.js'}}));
   await fs.writeFile(path.join(impostor,'background.js'),`chrome.runtime.connectNative('com.swaptech.stdownloadmanager');\n`);
   await writeSettings({['i'.repeat(32)]:{path:impostor,state:1}});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
   assert.deepEqual(calls,[]);
 
   // Nothing installed: previous guidance state.
   await writeSettings({});
-  assert.deepEqual(await scan(),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
+  assert.deepEqual(summary(await scan()),[{browser:'Chrome',connected:false,profiles:0,setupState:'missing'}]);
 });
 
 test('already-installed Firefox add-on auto-matches by ID at any version',async t=>{
@@ -260,6 +265,85 @@ test('already-installed Firefox add-on auto-matches by ID at any version',async 
   await fs.writeFile(path.join(profile,'extensions.json'),JSON.stringify({addons:[{id:FIREFOX_ADDON_ID,version:'0.1.1',active:true,appDisabled:false,defaultLocale:{name:'ST Download Manager Integration'}}]}));
   const calls=[];
   const result=await connectInstalledBrowsers({dataDirectory:path.join(root,'data'),integrationRoot,localAppData:path.join(root,'local'),roamingAppData:path.join(root,'roaming')},{register:async input=>calls.push(input)});
-  assert.deepEqual(result,[{browser:'Firefox',connected:true,profiles:1}]);
+  assert.deepEqual(summary(result),[{browser:'Firefox',connected:true,profiles:1}]);
   assert.deepEqual(calls,[{browser:'Firefox',extensionId:FIREFOX_ADDON_ID}]);
+});
+
+async function stProfileFixture(t) {
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'st-shared-manifest-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const integrationRoot=path.join(root,'app'),local=path.join(root,'local'),roaming=path.join(root,'roaming'),dataDirectory=path.join(root,'data');
+  await fs.mkdir(path.join(integrationRoot,'extension'),{recursive:true});
+  await fs.writeFile(path.join(integrationRoot,'extension','manifest.json'),JSON.stringify({name:'ST Download Manager Integration',version:'0.1.10'}));
+  const manifest={name:'ST Download Manager Integration',version:'0.1.9',description:'Send links to ST Download Manager for Windows.',permissions:['nativeMessaging'],background:{service_worker:'background.js'}};
+  const writeProfile=async(dir,settings,file='Secure Preferences')=>{
+    await fs.mkdir(dir,{recursive:true});
+    await fs.writeFile(path.join(dir,file),JSON.stringify({extensions:{settings}}));
+  };
+  const scan=()=>connectInstalledBrowsers({dataDirectory,integrationRoot,localAppData:local,roamingAppData:roaming},{register:async()=>({manifestPath:'mock'}),includeSetupState:true});
+  const chromeManifest=async()=>JSON.parse(await fs.readFile(path.join(dataDirectory,'NativeMessaging','Chrome.json'),'utf8'));
+  return {root,integrationRoot,local,roaming,dataDirectory,manifest,writeProfile,scan,chromeManifest};
+}
+
+test('Opera folder without the extension does not wipe Chrome allowed_origins (forbidden bug)',async t=>{
+  const f=await stProfileFixture(t);
+  const chromeId='a'.repeat(32);
+  await f.writeProfile(path.join(f.local,BROWSERS.Chrome.data,'Default'),{[chromeId]:{manifest:f.manifest,state:1}});
+  // Opera is installed (data folder + Preferences) but has no ST extension.
+  await f.writeProfile(path.join(f.roaming,BROWSERS.Opera.data),{},'Preferences');
+  const result=await f.scan();
+  const chrome=result.find(r=>r.browser==='Chrome');
+  assert.equal(chrome.connected,true);
+  assert.equal(chrome.extensionId,chromeId);
+  assert.equal(chrome.extensionVersion,'0.1.9');
+  const host=await f.chromeManifest();
+  assert.deepEqual(host.allowed_origins,[`chrome-extension://${chromeId}/`]);
+});
+
+test('Chrome and Opera with different extension IDs both stay allow-listed (union)',async t=>{
+  const f=await stProfileFixture(t);
+  const chromeId='b'.repeat(32),operaId='c'.repeat(32);
+  await f.writeProfile(path.join(f.local,BROWSERS.Chrome.data,'Default'),{[chromeId]:{manifest:f.manifest,state:1}});
+  await f.writeProfile(path.join(f.roaming,BROWSERS.Opera.data),{[operaId]:{manifest:{...f.manifest,version:'0.1.8'},state:1}},'Preferences');
+  const result=await f.scan();
+  assert.equal(result.find(r=>r.browser==='Chrome').extensionId,chromeId);
+  assert.equal(result.find(r=>r.browser==='Opera').extensionId,operaId);
+  const host=await f.chromeManifest();
+  assert.deepEqual([...host.allowed_origins].sort(),[`chrome-extension://${chromeId}/`,`chrome-extension://${operaId}/`].sort());
+});
+
+test('custom profile folder and truncated profile manifest still auto-match',async t=>{
+  const f=await stProfileFixture(t);
+  const id='d'.repeat(32);
+  // Custom directory name, no entry.path, manifest missing background field.
+  const truncated={name:'ST Download Manager Integration',version:'0.1.9',description:'Send links to ST Download Manager for Windows.',permissions:['nativeMessaging']};
+  await f.writeProfile(path.join(f.local,BROWSERS.Chrome.data,'My Work Profile'),{[id]:{manifest:truncated,state:1}});
+  const result=await f.scan();
+  const chrome=result.find(r=>r.browser==='Chrome');
+  assert.equal(chrome.connected,true);
+  assert.equal(chrome.extensionId,id);
+  assert.ok((await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${id}/`));
+});
+
+test('only proven removal drops an ID: tombstone and old-name extension',async t=>{
+  const f=await stProfileFixture(t);
+  const chromeId='e'.repeat(32),staleId='f'.repeat(32);
+  await f.writeProfile(path.join(f.local,BROWSERS.Chrome.data,'Default'),{[chromeId]:{manifest:f.manifest,state:1}});
+  await f.scan();
+  assert.ok((await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${chromeId}/`));
+  // Unreadable profile file: inconclusive scan must keep the ID.
+  await fs.writeFile(path.join(f.local,BROWSERS.Chrome.data,'Default','Secure Preferences'),'{not json');
+  await f.scan();
+  assert.ok((await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${chromeId}/`),'unreadable profile must not prune');
+  // Tombstone proves uninstall: ID is removed.
+  const profile=path.join(f.local,BROWSERS.Chrome.data,'Default');
+  await fs.writeFile(path.join(profile,'Secure Preferences'),JSON.stringify({extensions:{settings:{[chromeId]:{}},external_uninstalls:[chromeId]}}));
+  const after=await f.scan();
+  assert.equal(after.find(r=>r.browser==='Chrome')?.connected,false);
+  assert.ok(!(await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${chromeId}/`));
+  // Old-name extension positively identified: never allow-listed.
+  const awesome={...f.manifest,name:'Awesome Downloader Integration',description:'Send links to Awesome Downloader for Windows.'};
+  await f.writeProfile(profile,{[staleId]:{manifest:awesome,state:1}});
+  await f.scan();
+  assert.ok(!(await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${staleId}/`));
 });

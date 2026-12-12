@@ -100,3 +100,89 @@ test('development build never contacts GitHub', async () => {
   assert.equal(h.updater.checked, undefined);
   assert.equal(h.boxes.at(-1).title, 'Updates are unavailable in development');
 });
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { selectSetupAsset, lookupSha256, parseSha256Sums, fetchLatestRelease, downloadVerifiedInstaller } = require('../desktop/updater.cjs');
+
+function fakeResponse(body, contentType = 'application/json') {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  return {
+    ok: true, status: 200,
+    headers: { get: name => name.toLowerCase() === 'content-length' ? String(buf.length) : contentType },
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    body: { getReader: () => { let sent = false; return { read: async () => sent ? { done: true } : (sent = true, { done: false, value: buf }), cancel: async () => {} }; } }
+  };
+}
+
+test('updater selects the Setup installer, never the portable exe', () => {
+  const assets = [
+    { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/SHA256SUMS.txt' },
+    { name: 'ST.Download.Manager-Windows-0.1.10.exe', browser_download_url: 'https://example.com/portable' },
+    { name: 'ST.Download.Manager-Setup.exe', browser_download_url: 'https://example.com/setup' }
+  ];
+  assert.equal(selectSetupAsset(assets).name, 'ST.Download.Manager-Setup.exe');
+  assert.equal(selectSetupAsset(assets.slice(0, 2)), null);
+});
+
+test('SHA256SUMS lookup matches spaced and dotted names, hash still exact', () => {
+  const hash = 'a'.repeat(64);
+  const sums = parseSha256Sums(`${hash}  ST Download Manager-Setup.exe\n`);
+  assert.equal(lookupSha256(sums, 'ST.Download.Manager-Setup.exe'), hash);
+  assert.equal(lookupSha256(sums, 'ST Download Manager-Setup.exe'), hash);
+  assert.equal(lookupSha256(sums, 'ST.Download.Manager-Windows-0.1.10.exe'), undefined);
+});
+
+test('fetchLatestRelease picks Setup even when portable is listed first', async () => {
+  const payload = JSON.stringify({ tag_name: 'v0.1.10', html_url: 'https://example.com/release', assets: [
+    { name: 'ST.Download.Manager-Windows-0.1.10.exe', browser_download_url: 'https://example.com/portable' },
+    { name: 'ST.Download.Manager-Setup.exe', browser_download_url: 'https://example.com/setup' },
+    { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/sums' }
+  ] });
+  const release = await fetchLatestRelease({ fetchImpl: async () => fakeResponse(payload) });
+  assert.equal(release.exeAsset.name, 'ST.Download.Manager-Setup.exe');
+  assert.equal(release.sumsAsset.name, 'SHA256SUMS.txt');
+});
+
+test('downloadVerifiedInstaller verifies dotted asset against spaced sums entry and rejects portable/mismatch', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-updater-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installer = Buffer.from('fake installer bytes');
+  const hash = crypto.createHash('sha256').update(installer).digest('hex');
+  const sumsAsset = { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/sums' };
+  const setupAsset = { name: 'ST.Download.Manager-Setup.exe', browser_download_url: 'https://example.com/setup' };
+  const fetchImpl = async url => url.endsWith('/sums')
+    ? fakeResponse(`${hash}  ST Download Manager-Setup.exe\n`, 'text/plain')
+    : fakeResponse(installer, 'application/octet-stream');
+  const verified = await downloadVerifiedInstaller({ exeAsset: setupAsset, sumsAsset, tempDirectory: dir, fetchImpl });
+  assert.equal(verified.sha256, hash);
+  assert.equal(fs.readFileSync(verified.tempPath).equals(installer), true);
+  await assert.rejects(
+    downloadVerifiedInstaller({ exeAsset: { name: 'ST.Download.Manager-Windows-0.1.10.exe', browser_download_url: 'https://example.com/portable' }, sumsAsset, tempDirectory: dir, fetchImpl }),
+    /no Setup installer/);
+  const badFetch = async url => url.endsWith('/sums')
+    ? fakeResponse(`${'b'.repeat(64)}  ST.Download.Manager-Setup.exe\n`, 'text/plain')
+    : fakeResponse(installer, 'application/octet-stream');
+  await assert.rejects(
+    downloadVerifiedInstaller({ exeAsset: setupAsset, sumsAsset, tempDirectory: dir, fetchImpl: badFetch }),
+    /failed its SHA-256 check/);
+});
+
+test('legacy v0.1.8 updater logic succeeds against the v0.1.10 release naming', () => {
+  // v0.1.8 code: exeAsset = first .exe in GitHub API order (alphabetical),
+  // expected = sums.get(exeAsset.name) exact match. The v0.1.10 asset names
+  // and SHA256SUMS entries must satisfy that old logic, or the user on
+  // v0.1.8 can never auto-update.
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  const setupName = pkg.build.nsis.artifactName;
+  const portableName = pkg.build.portable.artifactName.replace('${version}', pkg.version);
+  assert.ok(!setupName.includes(' ') && !portableName.includes(' '), 'artifact names must be dotted, no spaces');
+  const assetNames = ['SHA256SUMS.txt', setupName, portableName].sort();
+  const firstExe = assetNames.find(name => /\.exe$/i.test(name));
+  assert.equal(firstExe, setupName, 'first .exe alphabetically must be the Setup installer');
+  const hash = 'c'.repeat(64);
+  const sums = parseSha256Sums(`${hash}  ${setupName}\n${'d'.repeat(64)}  ${portableName}\n`);
+  assert.equal(sums.get(firstExe), hash, 'exact-name sums lookup must hit for the old updater');
+});

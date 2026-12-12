@@ -73,7 +73,10 @@ function isStExtensionManifest(manifest) {
   const nativeMessaging = Array.isArray(manifest.permissions) && manifest.permissions.includes('nativeMessaging');
   const background = manifest.background?.service_worker === 'background.js'
     || (Array.isArray(manifest.background?.scripts) && manifest.background.scripts.includes('background.js'));
-  return description && nativeMessaging && background;
+  // Profile state can carry a truncated manifest (a field missing here or
+  // there); the exact name plus any two known markers is still this
+  // extension, while a same-name impostor with only one marker is not.
+  return [description, nativeMessaging, background].filter(Boolean).length >= 2;
 }
 
 function browserSpec(browser) {
@@ -134,105 +137,247 @@ async function registerBrowser({ browser, extensionId }, { dataDirectory, integr
   return { ok: true, manifestPath, extensionPath };
 }
 // Read only extension registrations, never browser history, cookies, or page data.
-// H16: allowed_origins must reflect exactly the extensions installed now —
-// an uninstalled extension keeps no access after the next rescan.
-async function pruneAllowedOrigins({ browser, dataDirectory, ids }) {
-  const manifestName = browser === 'Opera' ? 'Chrome' : browser;
+//
+// Allowed-origins policy (v0.1.10, the "forbidden" bug): Chrome and Opera
+// share one native-host manifest (Chrome.json). Pruning it after each
+// browser's scan meant an Opera folder without the extension wiped Chrome's
+// extension ID, and Chrome then answered "Access to the specified native
+// messaging host is forbidden" even though the dialog said "connected".
+// So: the shared manifest is synced once, after every sharing browser has
+// been scanned, to the UNION of their extension IDs. An ID is only removed
+// on positive proof — an external_uninstalls tombstone for that ID, or a
+// scan that positively identifies that ID as a different (old-name)
+// extension. "Not found in this scan" (missing/unreadable profile, custom
+// profile folder, marker miss) never removes access; the tradeoff is that
+// a truly uninstalled extension's ID can stay allow-listed until a tombstone
+// proves removal, which is harmless next to breaking a live install.
+const NON_PROFILE_DIRS = new Set([
+  'System Profile', 'Guest Profile', 'CertificateRevocation', 'OriginTrials',
+  'SSLErrorAssistant', 'FileTypePolicies', 'MEIPreload', 'ZxcvbnData',
+  'Crowd Deny', 'SafetyTips', 'Subresource Filter', 'OnDeviceHeadSuggestModel',
+  'OptimizationHints', 'PKIModel', 'TrustTokenKeyCommitments',
+  'FirstPartySetsPreloaded', 'PrivacySandboxAttestationsPreloaded',
+  'AmountExtractionHeuristicRegexes', 'TpcdMetadata', 'WasmTtsEngine',
+  'segmentation_platform', 'component_crx_cache', 'extensions_crx_cache',
+  'GraphiteDawnCache', 'ShaderCache', 'GrShaderCache', 'DawnGraphiteCache',
+  'DawnWebGPUCache', 'GPUCache', 'BrowserMetrics', 'Crashpad', 'Safe Browsing',
+  'CertificateTransparency', 'RecoveryImproved', 'hyphen-data'
+]);
+function manifestNameFor(browser) { return browser === 'Opera' ? 'Chrome' : browser; }
+
+async function syncAllowedOrigins({ manifestName, dataDirectory, integrationRoot, keepIds, removeIds }) {
   const folder = path.join(dataDirectory, 'NativeMessaging');
   const manifestPath = path.join(folder, `${manifestName}.json`);
-  let previous;
-  try { previous = JSON.parse(await fs.readFile(manifestPath, 'utf8')); } catch { return; }
-  if (!Array.isArray(previous.allowed_origins)) return;
-  const wanted = [...ids].sort().map(id => `chrome-extension://${id}/`);
-  if (JSON.stringify([...previous.allowed_origins].sort()) === JSON.stringify(wanted)) return;
-  const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
-  await fs.writeFile(`${manifestPath}.${stamp}.bak`, JSON.stringify(previous, null, 2));
-  await pruneBackups(folder, `${manifestName}.json.`);
-  await fs.writeFile(manifestPath, JSON.stringify({ ...previous, allowed_origins: wanted }, null, 2), 'utf8');
+  let previous = null, previousRaw = null;
+  try {
+    previousRaw = await fs.readFile(manifestPath, 'utf8');
+    previous = JSON.parse(previousRaw);
+  } catch { /* missing or invalid: rebuilt below if there is anything to allow */ }
+  const existing = Array.isArray(previous?.allowed_origins)
+    ? previous.allowed_origins.filter(value => /^chrome-extension:\/\/[a-p]{32}\/$/.test(value))
+      .map(value => value.slice('chrome-extension://'.length, -1))
+    : [];
+  const finalIds = [...new Set([...existing, ...keepIds])].filter(id => !removeIds.has(id)).sort();
+  if (!previous && !finalIds.length) return { manifestPath, allowedIds: [] };
+  const manifest = {
+    ...(previous && typeof previous === 'object' ? previous : {}),
+    name: NATIVE_HOST,
+    description: 'ST Download Manager browser bridge',
+    path: path.join(integrationRoot, 'integration', 'native-host.exe'),
+    type: 'stdio',
+    allowed_origins: finalIds.map(id => `chrome-extension://${id}/`)
+  };
+  const content = JSON.stringify(manifest, null, 2);
+  if (previousRaw !== content) {
+    await fs.mkdir(folder, { recursive: true });
+    if (previousRaw) {
+      const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
+      await fs.writeFile(`${manifestPath}.${stamp}.bak`, previousRaw);
+      await pruneBackups(folder, `${manifestName}.json.`);
+    }
+    await fs.writeFile(manifestPath, content, 'utf8');
+  }
+  // Read back: "connected" is only claimed for IDs really in the final file.
+  let allowedIds = [];
+  try {
+    const written = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    if (Array.isArray(written.allowed_origins)) {
+      allowedIds = written.allowed_origins
+        .filter(value => /^chrome-extension:\/\/[a-p]{32}\/$/.test(value))
+        .map(value => value.slice('chrome-extension://'.length, -1));
+    }
+  } catch { allowedIds = []; }
+  return { manifestPath, allowedIds };
 }
-async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localAppData = process.env.LOCALAPPDATA, roamingAppData = process.env.APPDATA }, { register = registerBrowser, includeSetupState = false } = {}) {
-  const results = [];
-  const expected = await fs.realpath(path.join(integrationRoot, 'extension'));
-  for (const [browser, spec] of Object.entries(BROWSERS).filter(([,value])=>!value.firefox)) {
-    const base=spec.dataRoot==='roaming'?roamingAppData:localAppData;
-    if(!base)continue;
-    const root = path.join(base, spec.data);
-    let profiles;
-    try { profiles = await fs.readdir(root, { withFileTypes: true }); } catch { continue; }
-    if(spec.rootProfile)profiles=[{name:'.',isDirectory:()=>true},...profiles];
-    const ids = new Set(), matchedProfiles = new Set(), setupStates = [];
-    for (const profile of profiles.filter(p => p.isDirectory() && (p.name==='.'||/^(Default|Profile \d+)$/.test(p.name)))) {
-      const inspected = await require('./browser-extension-state.cjs').readProfile(path.join(root, profile.name));
-      setupStates.push(inspected.state);
-        try {
-          const settings = inspected.settings;
-          const profileDir = path.join(root, profile.name);
-          for (const [id, entry] of Object.entries(settings)) {
-            if (!/^[a-p]{32}$/.test(id)) continue;
-            if (require('./browser-extension-state.cjs').disabled(entry)) continue;
-            // Where the extension files live, when the profile tells us:
-            // unpacked copies carry an absolute path, store installs a path
-            // relative to the profile's Extensions folder.
-            let extensionDir = null;
-            if (entry.path && path.isAbsolute(entry.path)) extensionDir = await fs.realpath(entry.path).catch(() => entry.path);
-            else if (entry.path) extensionDir = path.join(profileDir, 'Extensions', entry.path);
-            // The shipped folder itself is ours by definition.
-            if (extensionDir && extensionDir.toLowerCase() === expected.toLowerCase()) {
-              ids.add(id); matchedProfiles.add(profile.name); continue;
-            }
-            // Manifest from profile state first, then from the extension
-            // folder itself. Nothing else about the browser is read.
-            let manifest = entry.manifest || null;
-            if (!manifest?.name && extensionDir) {
-              manifest = await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8')
-                .then(raw => JSON.parse(raw)).catch(() => manifest);
-            }
-            if (manifest?.name) {
-              // A named extension matches only on ST identity (any version,
-              // any folder). A different name — including the old pre-rename
-              // extension, even under the published store ID — never matches.
-              if (!isStExtensionManifest(manifest)) continue;
-              // When the background script is readable it must talk to this
-              // app's native host; content may differ across versions.
-              if (extensionDir) {
-                const background = await fs.readFile(path.join(extensionDir, 'background.js'), 'utf8').catch(() => null);
-                if (background !== null && !background.includes(NATIVE_HOST)) continue;
-              }
-              ids.add(id); matchedProfiles.add(profile.name); continue;
-            }
-            // No name anywhere: legacy profile entries for the published
-            // extension carry only a path/version. The store ID is the
-            // identity in that case (a named old copy is handled above).
-            if (id === require('./extension-store.cjs').EXTENSION_ID && inspected.state === 'connected') {
-              ids.add(id); matchedProfiles.add(profile.name);
-            }
+
+async function scanChromiumBrowser(browser, spec, { integrationRoot, expected, shippedVersion, localAppData, roamingAppData }) {
+  const scan = {
+    browser, connected: new Map(), keepIds: new Set(), removeIds: new Set(),
+    matchedProfiles: new Set(), setupStates: [], rootFound: false, complete: true
+  };
+  const base = spec.dataRoot === 'roaming' ? roamingAppData : localAppData;
+  if (!base) { scan.complete = false; return scan; }
+  const root = path.join(base, spec.data);
+  let entries;
+  try { entries = await fs.readdir(root, { withFileTypes: true }); }
+  catch { scan.complete = false; return scan; }
+  scan.rootFound = true;
+  const candidates = [];
+  if (spec.rootProfile) candidates.push({ name: '.', dir: root });
+  for (const entry of entries) {
+    if (!entry.isDirectory() || NON_PROFILE_DIRS.has(entry.name)) continue;
+    candidates.push({ name: entry.name, dir: path.join(root, entry.name) });
+  }
+  for (const profile of candidates) {
+    const inspected = await require('./browser-extension-state.cjs').readProfile(profile.dir);
+    if (!inspected.found) continue; // not a profile folder at all
+    if (!inspected.complete) scan.complete = false;
+    scan.setupStates.push(inspected.state);
+    for (const id of inspected.removed || []) {
+      if (/^[a-p]{32}$/.test(id)) scan.removeIds.add(id);
+    }
+    try {
+      for (const [id, entry] of Object.entries(inspected.settings)) {
+        if (!/^[a-p]{32}$/.test(id) || !entry || typeof entry !== 'object') continue;
+        if (scan.removeIds.has(id) && !entry.path && !entry.manifest) continue;
+        let extensionDir = null;
+        if (entry.path && path.isAbsolute(entry.path)) extensionDir = await fs.realpath(entry.path).catch(() => entry.path);
+        else if (entry.path) extensionDir = path.join(profile.dir, 'Extensions', entry.path);
+        const isDisabled = require('./browser-extension-state.cjs').disabled(entry);
+        // The shipped folder itself is ours by definition.
+        if (extensionDir && extensionDir.toLowerCase() === expected.toLowerCase()) {
+          scan.keepIds.add(id);
+          if (!isDisabled) { scan.connected.set(id, shippedVersion || entry.manifest?.version || ''); scan.matchedProfiles.add(profile.name); }
+          continue;
+        }
+        // Folder manifest is authoritative when readable (profile state can
+        // be truncated); otherwise fall back to the profile manifest.
+        let manifest = entry.manifest || null;
+        if (extensionDir) {
+          const fromFolder = await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8')
+            .then(raw => JSON.parse(raw)).catch(() => null);
+          if (fromFolder) manifest = { ...(manifest || {}), ...fromFolder };
+        }
+        if (manifest?.name) {
+          if (!isStExtensionManifest(manifest)) {
+            // Positively a different extension (e.g. the old pre-rename
+            // one): it must never keep native-host access under this ID.
+            if (manifest.name !== EXTENSION_NAME) scan.removeIds.add(id);
+            continue;
           }
-        } catch { /* A running browser can temporarily replace a preference file. */ }
+          if (extensionDir) {
+            const background = await fs.readFile(path.join(extensionDir, 'background.js'), 'utf8').catch(() => null);
+            if (background !== null && !background.includes(NATIVE_HOST)) continue;
+          }
+          scan.keepIds.add(id);
+          if (!isDisabled) {
+            scan.connected.set(id, manifest.version || entry.manifest?.version || '');
+            scan.matchedProfiles.add(profile.name);
+          }
+          continue;
+        }
+        // No name anywhere: legacy profile entries for the published
+        // extension carry only a path/version. The store ID is the
+        // identity in that case (a named old copy is handled above).
+        if (id === require('./extension-store.cjs').EXTENSION_ID && inspected.state === 'connected' && !isDisabled) {
+          const version = entry.manifest?.version
+            || String(entry.path || '').match(/(\d+\.\d+\.\d+)/)?.[1] || '';
+          scan.keepIds.add(id);
+          scan.connected.set(id, version);
+          scan.matchedProfiles.add(profile.name);
+        }
+      }
+    } catch { scan.complete = false; }
+  }
+  return scan;
+}
+
+async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localAppData = process.env.LOCALAPPDATA, roamingAppData = process.env.APPDATA }, { register = registerBrowser, includeSetupState = false } = {}) {
+  const expected = await fs.realpath(path.join(integrationRoot, 'extension'));
+  const shippedVersion = await fs.readFile(path.join(integrationRoot, 'extension', 'manifest.json'), 'utf8')
+    .then(raw => JSON.parse(raw).version || '').catch(() => '');
+  const scans = [];
+  for (const [browser, spec] of Object.entries(BROWSERS).filter(([, value]) => !value.firefox)) {
+    scans.push(await scanChromiumBrowser(browser, spec, { integrationRoot, expected, shippedVersion, localAppData, roamingAppData }));
+  }
+  // Register every connected ID first (registry + manifest), then sync each
+  // manifest once to the union of the browsers sharing it.
+  for (const scan of scans) {
+    for (const extensionId of scan.connected.keys()) {
+      await register({ browser: scan.browser, extensionId }, { dataDirectory, integrationRoot });
     }
-    if (ids.size) {
-      let result;
-      for(const extensionId of ids)result=await register({ browser, extensionId }, { dataDirectory, integrationRoot });
-      results.push({ browser, connected: true, profiles: matchedProfiles.size });
-    } else if (includeSetupState) {
-      const setupState = ['approval', 'disabled', 'removed'].find(value => setupStates.includes(value)) || 'missing';
-      results.push({ browser, connected: false, profiles: 0, setupState });
+  }
+  const groups = new Map();
+  for (const scan of scans) {
+    const name = manifestNameFor(scan.browser);
+    if (!groups.has(name)) groups.set(name, { keepIds: new Set(), removeIds: new Set() });
+    const group = groups.get(name);
+    for (const id of scan.keepIds) group.keepIds.add(id);
+    for (const id of scan.removeIds) group.removeIds.add(id);
+  }
+  const allowedByManifest = new Map();
+  for (const [name, group] of groups) {
+    const synced = await syncAllowedOrigins({ manifestName: name, dataDirectory, integrationRoot, keepIds: group.keepIds, removeIds: group.removeIds });
+    allowedByManifest.set(name, new Set(synced.allowedIds));
+  }
+  const results = [];
+  for (const scan of scans) {
+    const allowed = allowedByManifest.get(manifestNameFor(scan.browser)) || new Set();
+    const extensions = [...scan.connected.entries()]
+      .filter(([id]) => allowed.has(id))
+      .map(([id, version]) => ({ id, version: version || '' }));
+    if (extensions.length) {
+      results.push({
+        browser: scan.browser, connected: true, profiles: scan.matchedProfiles.size,
+        extensionId: extensions[0].id, extensionVersion: extensions[0].version,
+        extensionIds: extensions.map(e => e.id), extensions
+      });
+    } else if (includeSetupState && scan.rootFound) {
+      const setupState = ['approval', 'disabled', 'removed'].find(value => scan.setupStates.includes(value)) || 'missing';
+      results.push({ browser: scan.browser, connected: false, profiles: 0, setupState, extensions: [] });
     }
-    await pruneAllowedOrigins({ browser, dataDirectory, ids });
   }
   const firefoxRoot = roamingAppData && path.join(roamingAppData, BROWSERS.Firefox.data);
   if (firefoxRoot) {
     const matchedProfiles = [];
+    let firefoxVersion = '';
     let profiles = [];
     try { profiles = await fs.readdir(firefoxRoot, { withFileTypes: true }); } catch { /* Firefox is not installed or has no profile yet. */ }
     for (const profile of profiles.filter(entry => entry.isDirectory())) {
       try {
         const extensions = JSON.parse(await fs.readFile(path.join(firefoxRoot, profile.name, 'extensions.json'), 'utf8')).addons || [];
-        if (extensions.some(addon => addon.id === FIREFOX_ADDON_ID && addon.active !== false && addon.appDisabled !== true)) matchedProfiles.push(profile.name);
+        const addon = extensions.find(a => a.id === FIREFOX_ADDON_ID && a.active !== false && a.appDisabled !== true);
+        if (addon) { matchedProfiles.push(profile.name); firefoxVersion = addon.version || firefoxVersion; }
       } catch { /* A running browser can temporarily replace its add-on database. */ }
     }
     if (matchedProfiles.length) {
       await register({ browser: 'Firefox', extensionId: FIREFOX_ADDON_ID }, { dataDirectory, integrationRoot });
-      results.push({ browser: 'Firefox', connected: true, profiles: matchedProfiles.length });
+      // Verify against the final manifest, creating/syncing it if the
+      // register step did not leave one behind.
+      const folder = path.join(dataDirectory, 'NativeMessaging');
+      const manifestPath = path.join(folder, 'Firefox.json');
+      let allowed = [];
+      try {
+        const written = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+        if (Array.isArray(written.allowed_extensions)) allowed = written.allowed_extensions;
+      } catch { /* synced below */ }
+      if (!allowed.includes(FIREFOX_ADDON_ID)) {
+        await fs.mkdir(folder, { recursive: true });
+        await fs.writeFile(manifestPath, JSON.stringify({
+          name: NATIVE_HOST, description: 'ST Download Manager browser bridge',
+          path: path.join(integrationRoot, 'integration', 'native-host.exe'), type: 'stdio',
+          allowed_extensions: [FIREFOX_ADDON_ID]
+        }, null, 2), 'utf8');
+        allowed = [FIREFOX_ADDON_ID];
+      }
+      if (allowed.includes(FIREFOX_ADDON_ID)) {
+        results.push({
+          browser: 'Firefox', connected: true, profiles: matchedProfiles.length,
+          extensionId: FIREFOX_ADDON_ID, extensionVersion: firefoxVersion,
+          extensionIds: [FIREFOX_ADDON_ID],
+          extensions: [{ id: FIREFOX_ADDON_ID, version: firefoxVersion }]
+        });
+      }
     }
   }
   return results;
@@ -259,4 +404,4 @@ async function prepareNativeHost(integrationRoot, executable) {
   }
   await fs.writeFile(path.join(folder, 'runtime-path.txt'), executable, 'utf8');
 }
-module.exports = { BROWSERS, EXTENSION_NAME, isStExtensionManifest, browserSpec, registerBrowser, connectInstalledBrowsers, prepareNativeHost, attemptIntegrationSetup, nativeHostSourceHash, verifyNativeHostSource, NATIVE_HOST, FIREFOX_ADDON_ID, NATIVE_HOST_SOURCE_SHA256 };
+module.exports = { BROWSERS, EXTENSION_NAME, isStExtensionManifest, browserSpec, registerBrowser, connectInstalledBrowsers, syncAllowedOrigins, prepareNativeHost, attemptIntegrationSetup, nativeHostSourceHash, verifyNativeHostSource, NATIVE_HOST, FIREFOX_ADDON_ID, NATIVE_HOST_SOURCE_SHA256 };

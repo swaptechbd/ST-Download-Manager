@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.9';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.10';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';

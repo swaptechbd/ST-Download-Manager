@@ -66,6 +66,28 @@ function parseSha256Sums(text) {
   return map;
 }
 
+// GitHub renames spaces in uploaded asset names to dots, while older
+// SHA256SUMS.txt files listed the local (spaced) file name. Treat names that
+// differ only by spaces/dots as the same file so those releases still verify;
+// the hash itself must still match exactly (fail-closed below).
+function normalizeAssetName(name) {
+  return String(name || '').trim().toLowerCase().replace(/[\s.]+/g, '.');
+}
+function lookupSha256(sums, name) {
+  if (sums.has(name)) return sums.get(name);
+  const wanted = normalizeAssetName(name);
+  for (const [entry, hash] of sums) {
+    if (normalizeAssetName(entry) === wanted) return hash;
+  }
+  return undefined;
+}
+function isSetupAsset(asset) {
+  return Boolean(asset?.name && /setup/i.test(asset.name) && /\.exe$/i.test(asset.name) && asset.browser_download_url);
+}
+function selectSetupAsset(assets) {
+  return (Array.isArray(assets) ? assets : []).find(isSetupAsset) || null;
+}
+
 function currentVersionOf(app) {
   try { return String(app.getVersion() || '').replace(/^v/i, '').trim(); } catch { return ''; }
 }
@@ -103,7 +125,7 @@ async function fetchLatestRelease({ fetchImpl = fetch } = {}) {
   const tag = String(data.tag_name || data.name || '').trim();
   if (!tag) throw new Error('GitHub Releases returned no version.');
   const assets = Array.isArray(data.assets) ? data.assets : [];
-  const exeAsset = assets.find(a => a?.name && /\.exe$/i.test(a.name) && a.browser_download_url);
+  const exeAsset = selectSetupAsset(assets);
   const sumsAsset = assets.find(a => a?.name && /^SHA256SUMS\.txt$/i.test(a.name) && a.browser_download_url);
   return { tag, version: tag.replace(/^v/i, '').trim(), htmlUrl: data.html_url || `https://github.com/${REPO}/releases`, exeAsset: exeAsset || null, sumsAsset: sumsAsset || null };
 }
@@ -112,10 +134,10 @@ async function fetchLatestRelease({ fetchImpl = fetch } = {}) {
 // asset, no entry for the file, or a mismatch all abort without installing.
 async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, fetchImpl = fetch, onProgress } = {}) {
   const fileName = sanitizeAssetName(exeAsset?.name);
-  if (!fileName) throw new Error('The release has no usable installer file.');
+  if (!fileName || !/setup/i.test(fileName)) throw new Error('This release has no Setup installer to download. Update cancelled.');
   if (!sumsAsset?.browser_download_url) throw new Error('This release has no SHA256SUMS.txt, so the installer cannot be verified. Update cancelled.');
   const sums = parseSha256Sums((await fetchLimited(sumsAsset.browser_download_url, { maxBytes: MAX_SUMS_BYTES, fetchImpl })).body.toString('utf8'));
-  const expected = sums.get(exeAsset.name);
+  const expected = lookupSha256(sums, exeAsset.name);
   if (!expected) throw new Error('SHA256SUMS.txt has no entry for the installer. Update cancelled.');
   const tempPath = path.join(tempDirectory, fileName);
   const hash = crypto.createHash('sha256');
@@ -315,4 +337,4 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
   return { check, installUpdate, start, promptForAvailableUpdate, available: () => available };
 }
 
-module.exports = { REPO, BRAND, CHECK_INTERVAL_MS, createUpdateController, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };
+module.exports = { REPO, BRAND, CHECK_INTERVAL_MS, createUpdateController, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, normalizeAssetName, lookupSha256, isSetupAsset, selectSetupAsset, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };

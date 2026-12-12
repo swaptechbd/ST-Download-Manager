@@ -3,6 +3,33 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.10] — 2026-12-12
+
+- **Browser downloads are actually caught (native-host "forbidden" fixed):**
+  Chrome and Opera share one native-host manifest, but it was pruned after
+  each browser's scan — an Opera folder without the extension wiped Chrome's
+  extension ID from `allowed_origins`, so Chrome answered "Access to the
+  specified native messaging host is forbidden" and kept the download in the
+  browser even though the dialog said "Chrome connected". The shared manifest
+  is now synced once to the union of Chrome+Opera extension IDs, and an ID is
+  only removed on positive proof (uninstall tombstone or a positively
+  identified old-name extension) — an inconclusive scan never removes access.
+  Custom profile folder names are scanned too, truncated profile manifests
+  still auto-match, and the dialog now shows the registered extension ID and
+  version it verified in the final manifest. Intercept stays ON by default:
+  browser download → pause → native host → desktop bridge → browser download
+  cancelled; it only resumes in the browser if the desktop rejects it.
+- **Auto-update works:** release artifacts are now named with dots
+  (`ST.Download.Manager-Setup.exe`, `ST.Download.Manager-Windows-<version>.exe`)
+  so `SHA256SUMS.txt` entries match the GitHub asset names exactly — before,
+  GitHub renamed spaces to dots on upload and the updater's exact-name lookup
+  failed with "SHA256SUMS.txt has no entry for the installer". The updater now
+  selects the Setup installer explicitly (never the portable exe), tolerates
+  spaced/dotted checksum names for older releases, and still fails closed on
+  a hash mismatch. The Setup exe also sorts before the portable exe, so even
+  the old v0.1.8 updater (first `.exe` + exact checksum name) can auto-update
+  to this release.
+
 ## [0.1.9] — 2026-12-12
 
 - **Browser downloads are caught automatically:** interception is now ON by
