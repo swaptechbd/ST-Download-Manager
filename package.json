@@ -1,6 +1,6 @@
 {
   "name": "st-download-manager",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "A Windows download manager with segmented transfers and browser video capture",
   "main": "desktop/main.cjs",
   "private": true,
@@ -37,8 +37,6 @@
       "core/**/*",
       "renderer/**/*",
       "assets/**/*",
-      "integration/**/*",
-      "extension/**/*",
       "THIRD-PARTY.md",
       "LICENSE",
       "package.json",
@@ -61,14 +59,6 @@
       {
         "from": "node_modules/googlevideo/LICENSE",
         "to": "licenses/googlevideo-LICENSE.txt"
-      },
-      {
-        "from": "vendor",
-        "to": "tools",
-        "filter": [
-          "yt-dlp.exe",
-          "*.txt"
-        ]
       },
       {
         "from": "extension",
@@ -94,6 +84,13 @@
         "to": "tools",
         "filter": [
           "**/*"
+        ]
+      },
+      {
+        "from": "vendor",
+        "to": "tools",
+        "filter": [
+          "*.txt"
         ]
       }
     ],

@@ -95,7 +95,7 @@ builds; Chrome, Edge and Brave users should use the published extension above:
 The exact location for your computer is displayed as **Extension folder** in the
 selected browser's guide. A normal installed copy uses:
 
-`C:\Users\YOUR-WINDOWS-USERNAME\.awesome-downloader\BrowserIntegration\extension`
+`C:\Users\YOUR-WINDOWS-USERNAME\AppData\Roaming\ST Download Manager\BrowserIntegration\extension`
 
 That path is an example; **Copy extension folder path** copies your actual path
 with your own Windows username. **Show folder** opens that folder in
@@ -151,5 +151,5 @@ After an extension update, reload your video tabs if their download button is
 missing.
 
 Uninstall through Windows **Settings → Apps**. Remove the browser extension
-separately. Downloads and the `.awesome-downloader` folder in your Windows user
-folder are not automatically deleted.
+separately. Downloads and the `ST Download Manager` folder in your Windows
+`AppData\Roaming` folder are not automatically deleted.

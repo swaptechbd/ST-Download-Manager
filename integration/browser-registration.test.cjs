@@ -12,7 +12,7 @@ test('supported browsers use distinct native-host roots except Opera Chrome comp
   assert.equal(browserSpec('Edge').registry,'Microsoft\\Edge');
   assert.equal(browserSpec('Brave').registry,'BraveSoftware\\Brave-Browser');
   assert.equal(browserSpec('Firefox').firefox,true);
-  assert.throws(()=>browserSpec('Unknown'),/Choose Chrome, Edge, Brave, Opera, or Firefox/);
+  assert.throws(()=>browserSpec('Unknown'),/Choose Chrome, Edge, Brave, Opera, Opera GX, or Firefox/);
 });
 
 test('automatic discovery connects every installed Chromium browser and profile',async t=>{
@@ -346,4 +346,35 @@ test('only proven removal drops an ID: tombstone and old-name extension',async t
   await f.writeProfile(profile,{[staleId]:{manifest:awesome,state:1}});
   await f.scan();
   assert.ok(!(await f.chromeManifest()).allowed_origins.includes(`chrome-extension://${staleId}/`));
+});
+
+test('live install wins over a tombstone for the same ID in a sharing browser',async t=>{
+  const {syncAllowedOrigins}=require('../desktop/browser-registration.cjs');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'st-keepwins-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const id='a'.repeat(32), stale='b'.repeat(32);
+  const synced=await syncAllowedOrigins({manifestName:'Chrome',dataDirectory:root,integrationRoot:root,
+    keepIds:new Set([id]),removeIds:new Set([id,stale])});
+  assert.deepEqual(synced.allowedIds,[id]);
+});
+
+test('one browser registration failure does not abort the other browsers',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'st-regfail-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const local=path.join(root,'local'),roaming=path.join(root,'roaming'),integrationRoot=path.join(root,'app');
+  const extension=path.join(integrationRoot,'extension');
+  await fs.mkdir(extension,{recursive:true});
+  for(const [browser,id] of [['Chrome','a'.repeat(32)],['Edge','b'.repeat(32)]]){
+    const folder=path.join(local,BROWSERS[browser].data,'Default');await fs.mkdir(folder,{recursive:true});
+    await fs.writeFile(path.join(folder,'Preferences'),JSON.stringify({extensions:{settings:{[id]:{path:extension}}}}));
+  }
+  const profile=path.join(roaming,BROWSERS.Firefox.data,'profile.default');
+  await fs.mkdir(profile,{recursive:true});
+  await fs.writeFile(path.join(profile,'extensions.json'),JSON.stringify({addons:[{id:FIREFOX_ADDON_ID,active:true,appDisabled:false}]}));
+  const result=await connectInstalledBrowsers(
+    {dataDirectory:path.join(root,'data'),integrationRoot,localAppData:local,roamingAppData:roaming},
+    {register:async input=>{ if(input.browser==='Chrome')throw new Error('locked'); return {manifestPath:'unused'}; }});
+  assert.deepEqual(result.map(value=>value.browser),['Chrome','Edge','Firefox']);
+  assert.equal(result.errors.length,1);
+  assert.equal(result.errors[0].browser,'Chrome');
 });

@@ -32,7 +32,7 @@ async function refresh() {
     row.append(check,label,button); list.append(row);
   });
 }
-document.querySelector('#collect').onclick=async()=> { try { await api.tabs.sendMessage(tab.id,{action:'collectLinks'}); await refresh(); } catch(e) { status.textContent='Reload this web page to enable link detection. '+friendlyError(e.message); } };
+document.querySelector('#collect').onclick=async()=> { try { await api.tabs.sendMessage(tab.id,{action:'collectLinks'},{frameId:0}); await refresh(); } catch(e) { status.textContent='Reload this web page to enable link detection. '+friendlyError(e.message); } };
 document.querySelector('#selected').onclick=async()=> {
   const selected=[...list.querySelectorAll('input:checked')].map(el=>items[Number(el.dataset.index)]);
   if (!selected.length) { status.textContent='Select at least one link.'; return; }

@@ -23,14 +23,14 @@ function createContextMenu() {
   return menu;
 }
 
-function showIDMContextMenu(x, y, d) {
+function showDownloadContextMenu(x, y, d) {
   const menu = createContextMenu();
   menu.setAttribute('role', 'menu');
   menu.setAttribute('aria-label', 'Download actions');
   const status = statusOf(d);
   const items = [
     { label: "Open", disabled: status !== "completed", action: () => call("openFile", d.path || d.targetPath || (d.saveDirectory && d.filename ? (d.saveDirectory + "/" + d.filename) : "")) },
-    { label: "Open folder", disabled: status !== "completed", action: () => call("revealFile", d.path || d.targetPath || (d.saveDirectory && d.filename ? (d.saveDirectory + "/" + d.filename) : "")) },
+    { label: "Open folder", disabled: !(d.path || d.targetPath || d.saveDirectory), action: () => call("revealFile", d.path || d.targetPath || (d.saveDirectory && d.filename ? (d.saveDirectory + "/" + d.filename) : "")) },
     { type: "separator" },
     { label: "Resume", disabled: !canResume(d), action: () => performAction(d, "resume") },
     { label: "Stop", disabled: !canPause(d), action: () => performAction(d, "pause") },
@@ -102,9 +102,8 @@ function expandWildcards(text) {
       const start = parseInt(match[1], 10);
       const end = parseInt(match[2], 10);
       const pad = match[1].length;
-      const min = Math.min(start, end);
-      const max = Math.max(start, end);
-      for (let i = min; i <= Math.min(max, min + 100); i++) {
+      const step = start <= end ? 1 : -1;
+      for (let i = start, count = 0; count < 100 && (step > 0 ? i <= end : i >= end); i += step, count++) {
         result.push(line.replace(pattern, String(i).padStart(pad, "0")));
       }
     } else {
@@ -125,10 +124,6 @@ function expandWildcards(text) {
   window.updateCategoryFolder = function(category) {
     const dirInput = document.getElementById('add-directory');
     if (!dirInput) return;
-    const baseDir = localStorage.getItem('st-base-download-dir') || dirInput.value || '';
-    if (!baseDir) return;
-
-    const cleanBase = baseDir.replace(/\\[^\\]+$/, '').replace(/\/[^\/]+$/, '');
     const map = {
       'Video': 'Video',
       'Audio': 'Audio',
@@ -136,11 +131,21 @@ function expandWildcards(text) {
       'Documents': 'Documents',
       'Programs': 'Programs'
     };
-
-    if (category && map[category]) {
-      const sep = cleanBase.includes('\\') ? '\\' : '/';
-      dirInput.value = `${cleanBase}${sep}${map[category]}`;
-    }
+    if (!category || !map[category]) return;
+    // A remembered folder for this category wins over the automatic one.
+    try {
+      if (state?.settings?.categoryDirectories?.[category]) return;
+    } catch (e) { /* state not initialised yet */ }
+    const baseDir = (localStorage.getItem('st-base-download-dir') || dirInput.value || '').replace(/[\\/]+$/, '');
+    if (!baseDir) return;
+    const sep = baseDir.includes('\\') ? '\\' : '/';
+    const lastSegment = baseDir.split(/[\\/]/).pop();
+    const knownFolders = new Set(Object.values(map));
+    const cleanBase = knownFolders.has(lastSegment)
+      ? baseDir.slice(0, baseDir.length - lastSegment.length).replace(/[\\/]+$/, '')
+      : baseDir;
+    dirInput.value = `${cleanBase}${sep}${map[category]}`;
+    localStorage.setItem('st-base-download-dir', cleanBase);
   };
 
   // সোশ্যাল মিডিয়া লিংক ডিটেকশন (Facebook, Instagram, TikTok)
@@ -397,8 +402,8 @@ function setPlaylistOptions(select, options) {
 }
 function defaultFormatOptions() {
   return [
-    { value: 'bestvideo+bestaudio/best', label: 'Best Available Video' },
-    { value: 'bestaudio/best', label: 'Audio Only (MP3)', isAudio: true }
+    { value: '', label: 'Best Available Video' },
+    { value: 'audio', label: 'Audio Only (MP3)', isAudio: true }
   ];
 }
 
@@ -441,7 +446,10 @@ window.promptPlaylistVideos = async function(playlistUrl) {
   }
 
   return new Promise(async (resolve) => {
-    btnCancel.onclick = () => { dlg.close(); resolve(null); };
+    let settled = false;
+    const settle = value => { if (!settled) { settled = true; resolve(value); } };
+    dlg.addEventListener('close', () => settle(null), { once: true });
+    btnCancel.onclick = () => { dlg.close(); settle(null); };
 
     try {
       const res = await call('fetchPlaylist', playlistUrl);
@@ -486,15 +494,15 @@ window.promptPlaylistVideos = async function(playlistUrl) {
           const isAudio = opt ? opt.dataset.isAudio === 'true' : false;
           const formatVal = qSelect.value;
           dlg.close();
-          resolve(selected.length > 0 ? { urls: selected, format: formatVal, isAudio: isAudio } : null);
+          settle(selected.length > 0 ? { urls: selected, format: formatVal, isAudio: isAudio } : null);
         };
       } else {
         dlg.close();
-        resolve([playlistUrl]);
+        settle({ urls: [playlistUrl] });
       }
     } catch(e) {
       dlg.close();
-      resolve([playlistUrl]);
+      settle({ urls: [playlistUrl] });
     }
   });
 };
@@ -511,7 +519,10 @@ window.promptVideoQuality = async function(url) {
   dlg.showModal();
 
   return new Promise(async (resolve) => {
-    btnCancel.onclick = () => { dlg.close(); resolve(null); };
+    let settled = false;
+    const settle = value => { if (!settled) { settled = true; resolve(value); } };
+    dlg.addEventListener('close', () => settle(null), { once: true });
+    btnCancel.onclick = () => { dlg.close(); settle(null); };
 
     try {
       const res = await call('fetchResolutions', url);
@@ -522,15 +533,15 @@ window.promptVideoQuality = async function(url) {
         btnDl.onclick = () => {
           const opt = select.selectedOptions[0];
           dlg.close();
-          resolve({ ok: true, format: opt.value, isAudio: opt.dataset.isAudio === 'true' });
+          settle({ ok: true, format: opt.value, isAudio: opt.dataset.isAudio === 'true' });
         };
       } else {
         dlg.close();
-        resolve({ ok: true, direct: true });
+        settle({ ok: true, direct: true });
       }
     } catch(e) {
       dlg.close();
-      resolve({ ok: true, direct: true });
+      settle({ ok: true, direct: true });
     }
   });
 };
@@ -539,15 +550,15 @@ window.promptVideoQuality = async function(url) {
 (function() {
   const dlg = document.createElement("dialog");
   dlg.id = "st-quality-dlg";
-  dlg.style.cssText = "border:1px solid #0078d7;border-radius:6px;padding:16px;background:#1f1f1f;color:#fff;z-index:99999;box-shadow:0 8px 24px rgba(0,0,0,0.6);min-width:340px;";
-  dlg.innerHTML = `<h4 id="st-q-title" style="margin:0 0 10px 0;font-size:13px;color:#61afef;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px;">Fetching video info...</h4>
+  dlg.style.cssText = "border:1px solid var(--border-strong);border-radius:6px;padding:16px;background:var(--bg-window);color:var(--text-main);z-index:99999;box-shadow:0 8px 24px rgba(0,0,0,0.6);min-width:340px;";
+  dlg.innerHTML = `<h4 id="st-q-title" style="margin:0 0 10px 0;font-size:13px;color:var(--primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px;">Fetching video info...</h4>
     <div style="margin-bottom:12px;">
-      <label style="display:block;margin-bottom:5px;font-size:11px;color:#aaa;">Select Resolution / Format:</label>
-      <select id="st-q-select" style="width:100%;padding:6px;background:#2d2d2d;color:#fff;border:1px solid #444;border-radius:4px;outline:none;"></select>
+      <label style="display:block;margin-bottom:5px;font-size:11px;color:var(--text-secondary);">Select Resolution / Format:</label>
+      <select id="st-q-select" style="width:100%;padding:6px;background:var(--bg-window);color:var(--text-main);border:1px solid var(--border-strong);border-radius:4px;outline:none;"></select>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;">
-      <button id="st-q-cancel" type="button" style="padding:4px 10px;background:#444;color:#fff;border:none;border-radius:3px;cursor:pointer;">Cancel</button>
-      <button id="st-q-download" type="button" style="padding:4px 12px;background:#0078d7;color:#fff;border:none;border-radius:3px;cursor:pointer;">Download</button>
+      <button id="st-q-cancel" type="button" style="padding:4px 10px;background:var(--bg-sidebar);color:var(--text-main);border:1px solid var(--border-strong);border-radius:3px;cursor:pointer;">Cancel</button>
+      <button id="st-q-download" type="button" style="padding:4px 12px;background:#0369a1;color:#fff;border:none;border-radius:3px;cursor:pointer;">Download</button>
     </div>`;
   document.body.appendChild(dlg);
 })();
@@ -594,7 +605,7 @@ registrationFieldset.append(element('legend','','Connect browser'));
 const browserLine = element('div','form-line');
 const browserLabel = element('label','','Browser:'); browserLabel.htmlFor = 'register-browser';
 const browserSelect = element('select'); browserSelect.id = 'register-browser';
-for (const browser of ['Chrome','Edge','Brave','Opera','Firefox']) browserSelect.append(element('option','',browser));
+for (const browser of ['Chrome','Edge','Brave','Opera','Opera GX','Firefox']) browserSelect.append(element('option','',browser));
 browserLine.append(browserLabel,browserSelect);
 const idLine = element('div','form-line'); const idLabel = element('label','','Extension ID:'); idLabel.htmlFor = 'register-extension-id';
 const idInput = element('input'); idInput.id = 'register-extension-id'; idInput.required = true; idInput.spellcheck = false;
@@ -623,7 +634,7 @@ automaticConnection.after(retryConnection);
 const installHelp = element('section');
 installHelp.append(element('p','','The browser extension adds “Download this video” buttons to web videos. It is included with ST Download Manager. Follow these steps once for each browser you use.'));
 const setupActions = element('div','transfer-buttons');
-for (const browser of ['Chrome','Edge','Brave','Opera']) {
+for (const browser of ['Chrome','Edge','Brave','Opera','Opera GX','Firefox']) {
   const button = element('button','button',`Open ${browser} extensions`); button.type = 'button';
   button.addEventListener('click',async()=>{try{await call('browserSetup',{action:'open',browser});}catch(error){notify(messageOf(error),true);}});
   setupActions.append(button);
@@ -744,7 +755,7 @@ function canPause(d) { return d && !d.needsReview && ['downloading','connecting'
 function matches(d) { const status = statusOf(d); if (filter === 'completed' && status !== 'completed') return false; if (filter === 'unfinished' && status === 'completed') return false; if (filter === 'queued' && !['queued','scheduled','paused'].includes(status)) return false; if (category && categoryOf(d) !== category) return false; return !searchTerm || `${d.filename || ''} ${d.url || ''}`.toLowerCase().includes(searchTerm); }
 function paintSelection() { $$('.download-row').forEach(row => { const active=selectedIds.has(row.dataset.id); row.classList.toggle('selected',active); row.setAttribute('aria-selected',String(active)); }); updateControls(); }
 function selectDownload(id,{additive=false,toggle=false}={}) { if(!additive)selectedIds.clear(); if(toggle&&selectedIds.has(id))selectedIds.delete(id); else if(id)selectedIds.add(id); selectedId=selectedIds.has(id)?id:(selectedIds.values().next().value||null); paintSelection(); }
-function rowFor(d) { const status = statusOf(d), percent = percentage(d); const row = element('tr','download-row'); row.dataset.id = d.id; row.dataset.status = status; row.classList.toggle('selected',selectedIds.has(d.id)); row.setAttribute('aria-selected',String(selectedIds.has(d.id))); const nameCell = element('td'); nameCell.title = d.filename || d.url; const name = element('span','file-name'); name.append(element('span','file-type-icon',status === 'completed' ? '✓' : status === 'failed' ? '!' : '↓'),element('span','',d.filename || 'Preparing file…')); nameCell.append(name); const names = {completed:'Complete',downloading:percent === null ? 'Receiving data…' : `${percent.toFixed(2)}%`,connecting:'Connecting…',assembling:'Finalizing…',queued:'Queued',scheduled:'Scheduled',paused:'Stopped',cancelled:'Cancelled',failed:'Error'}; const statusCell = element('td',`row-status ${status}`,names[status] || status); statusCell.title = d.error || names[status] || status; const description = d.description || d.error || d.notice || (d.scheduledAt && status === 'scheduled' ? `Starts ${date(d.scheduledAt)}` : ''); const descriptionCell = element('td','',description); descriptionCell.title = description; row.append(nameCell,element('td','',['queued','scheduled','paused'].includes(status) ? '✓' : ''),element('td','',sizeLabel(d)),statusCell,element('td','',status === 'downloading' ? timeLeft(d) : ''),element('td','',status === 'downloading' ? `${bytes(d.speed)}/sec` : ''),element('td','',date(d.lastTry || d.createdAt)),descriptionCell); row.addEventListener('click',event => {if(suppressRowClick)return;selectDownload(d.id,{additive:event.ctrlKey||event.metaKey,toggle:event.ctrlKey||event.metaKey});}); row.addEventListener('dblclick',() => showDetails(d.id)); row.addEventListener('contextmenu',event => { event.preventDefault(); selectDownload(d.id); showIDMContextMenu(event.clientX, event.clientY, d); }); return row; }
+function rowFor(d) { const status = statusOf(d), percent = percentage(d); const row = element('tr','download-row'); row.dataset.id = d.id; row.dataset.status = status; row.classList.toggle('selected',selectedIds.has(d.id)); row.setAttribute('aria-selected',String(selectedIds.has(d.id))); const nameCell = element('td'); nameCell.title = d.filename || d.url; const name = element('span','file-name'); name.append(element('span','file-type-icon',status === 'completed' ? '✓' : status === 'failed' ? '!' : '↓'),element('span','',d.filename || 'Preparing file…')); nameCell.append(name); const names = {completed:'Complete',downloading:percent === null ? 'Receiving data…' : `${percent.toFixed(2)}%`,connecting:'Connecting…',assembling:'Finalizing…',queued:'Queued',scheduled:'Scheduled',paused:'Stopped',cancelled:'Cancelled',failed:'Error'}; const statusCell = element('td',`row-status ${status}`,names[status] || status); statusCell.title = d.error || names[status] || status; const description = d.description || d.error || d.notice || (d.scheduledAt && status === 'scheduled' ? `Starts ${date(d.scheduledAt)}` : ''); const descriptionCell = element('td','',description); descriptionCell.title = description; row.append(nameCell,element('td','',['queued','scheduled','paused'].includes(status) ? '✓' : ''),element('td','',sizeLabel(d)),statusCell,element('td','',status === 'downloading' ? timeLeft(d) : ''),element('td','',status === 'downloading' ? `${bytes(d.speed)}/sec` : ''),element('td','',date(d.lastTry || d.createdAt)),descriptionCell); row.addEventListener('click',event => {if(suppressRowClick)return;selectDownload(d.id,{additive:event.ctrlKey||event.metaKey,toggle:event.ctrlKey||event.metaKey});}); row.addEventListener('dblclick',() => showDetails(d.id)); row.addEventListener('contextmenu',event => { event.preventDefault(); selectDownload(d.id); showDownloadContextMenu(event.clientX, event.clientY, d); }); return row; }
 function updateControls() { const d = selected(), busy = d && pending.has(d.id); $('#resume-selected').disabled = (!canResume(d) && !d?.needsReview) || busy; $('#stop-selected').disabled = !canPause(d) || busy; $('#remove-selected').disabled = !d || busy; $('#open-selected').disabled = !d || statusOf(d) !== 'completed'; $('#reveal-selected').disabled = !d; $('#details-selected').disabled = !d; $('#pause-all').disabled = !state.downloads.some(canPause); $('#stop-queue').disabled = $('#pause-all').disabled; $('#resume-all').disabled = !state.downloads.some(canResume); $('#remove-completed').disabled = !state.downloads.some(d => statusOf(d) === 'completed'); $('#scheduler-start').disabled = $('#resume-all').disabled; $('#scheduler-stop').disabled = $('#pause-all').disabled; }
 function render() { visibleDownloads = state.downloads.filter(matches).sort((a,b) => { const result = sort === 'total' ? numeric(a.total) - numeric(b.total) : sort === 'createdAt' ? new Date(a.createdAt || 0) - new Date(b.createdAt || 0) : String(a[sort] || '').localeCompare(String(b[sort] || '')); return ascending ? result : -result; }); $('#download-list').replaceChildren(...visibleDownloads.map(rowFor)); $('#empty-state').hidden = visibleDownloads.length > 0; $('#empty-message').textContent = searchTerm ? 'No downloads match your search.' : 'No downloads to display.'; const complete = state.downloads.filter(d => statusOf(d) === 'completed').length; $('#list-count').textContent = `${visibleDownloads.length} ${visibleDownloads.length === 1 ? 'download' : 'downloads'}${state.downloads.length !== visibleDownloads.length ? ` of ${state.downloads.length}` : ''} (${complete} completed)`; $('#status-summary').textContent = `${bytes(state.downloads.reduce((sum,d) => sum + numeric(d.speed),0))}/sec`; updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } if ($('#scheduler-dialog').open) renderScheduler(); }
 async function performAction(d,action) { if (!d || pending.has(d.id)) return; if (action === 'remove' && !window.confirm(`Delete “${d.filename || 'this download'}” from the download list?\n\nThe downloaded file will remain on your PC.`)) return; pending.add(d.id); updateControls(); try { await call('action',{id:d.id,action}); await refresh(); } catch (error) { notify(messageOf(error),true); } finally { pending.delete(d.id); updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } } }
@@ -799,9 +810,9 @@ function renderDetails() { const d = state.downloads.find(d => d.id === detailId
   } catch(e) {
     $('#transfer-source').textContent = d.url || '';
   } $('#transfer-source').title = d.url || ''; const names = {completed:'Complete',downloading:'Receiving data…',connecting:'Connecting…',paused:'Stopped',queued:'Queued',scheduled:'Scheduled',failed:'Error',cancelled:'Cancelled',assembling:'Finalizing…'}; const rows = [['Status',names[status] || status],['File size',sizeLabel(d)],['Downloaded',`${bytes(d.downloaded)}${percent !== null ? ` (${percent.toFixed(2)}%)` : ''}`],['Transfer rate',status === 'downloading' ? `${bytes(d.speed)}/sec` : '0 B/sec'],['Time left',status === 'downloading' ? timeLeft(d) || 'Estimating…' : '—'],['Resume capability',d.resumable === true ? 'Yes' : d.resumable === false ? 'No' : 'Checking…']]; if (numeric(d.duration)) rows.splice(1,0,['Video duration',`${Math.floor(d.duration/60)} min ${Math.floor(d.duration%60)} sec`]); if(d.streamProgress?.total&&status!=='completed')rows.push(['Segments',`${d.streamProgress.completed} / ${d.streamProgress.total}`]); if (d.scheduledAt && status === 'scheduled') rows.push(['Start at',date(d.scheduledAt)]); if (d.notice) rows.push(['Note',d.notice]); content.replaceChildren(); for (const [label,value] of rows) content.append(element('dt','',label),element('dd','',value)); const progress = $('#detail-progress'); if (percent === null && ['downloading','connecting'].includes(status)) progress.removeAttribute('value'); else progress.value = percent || 0; const segments = Array.isArray(d.connectionsProgress) ? d.connectionsProgress : []; const bars = $('#segment-bars'), map = $('#segment-map'); bars.replaceChildren(); map.replaceChildren(); for (let index = 0; index < segments.length; index++) { const segment = segments[index]; const row = element('tr'); const segmentStatus = segment.status === 'complete' || segment.status === 'completed' ? 'Completed.' : segment.status || (status === 'downloading' ? 'Receiving data…' : names[status] || status); row.append(element('td','',String(index + 1)),element('td','',bytes(segment.downloaded)),element('td','',segmentStatus)); bars.append(row); /* অনলি ১টা মেইন বার থাকবে, আলাদা ৩২টা বার রেন্ডার হবে না */ } $('#segment-note').textContent = segments.length ? `${segments.length} connection(s)` : status === 'completed' ? 'Download completed.' : 'Connection progress appears when the transfer starts.'; $('#detail-error').textContent = d.error || ''; $('#detail-error').hidden = !d.error; $('#detail-open').disabled = status !== 'completed'; $('#detail-resume').disabled = !canResume(d) || pending.has(d.id); $('#detail-stop').disabled = !canPause(d) || pending.has(d.id); $('#detail-cancel').disabled = ['completed','cancelled'].includes(status) || pending.has(d.id); $('.transfer-buttons').hidden=status==='completed'; $('#download-complete-actions').hidden=status!=='completed'; $('#details-dialog').classList.toggle('is-complete',status==='completed'); }
-function setDetailTab(name) { for (const tab of ['status','speed','completion']) { const active = tab === name; $(`#tab-${tab}`).classList.toggle('active-tab',active); $(`#tab-${tab}`).setAttribute('aria-selected',String(active)); $(`#${tab}-panel`).hidden = !active; } }
+function setDetailTab(name) { for (const tab of ['status','speed','completion','checksum']) { const active = tab === name; $(`#tab-${tab}`).classList.toggle('active-tab',active); $(`#tab-${tab}`).setAttribute('aria-selected',String(active)); $(`#${tab}-panel`).hidden = !active; } }
 function setView(nextFilter,nextCategory = '') { filter = nextFilter; category = nextCategory; $$('[data-filter],[data-category]').forEach(button => { const active = nextCategory ? button.dataset.category === nextCategory : button.dataset.filter === nextFilter; button.classList.toggle('selected',active); if (active) button.setAttribute('aria-current','page'); else button.removeAttribute('aria-current'); }); render(); }
-function openSettings() { const settings = state.settings; $('#default-directory').value = settings.defaultDirectory || ''; $('#max-concurrent').value = settings.maxConcurrent || 3; $('#connections').value = settings.connections || 8; $('#speed-limit').value = settings.speedLimitKbps || 0; $('#settings-error').hidden = true; showDialog('#settings-dialog'); }
+function openSettings() { window.loadExtendedSettings?.(); const settings = state.settings; $('#default-directory').value = settings.defaultDirectory || ''; $('#max-concurrent').value = settings.maxConcurrent || 3; $('#connections').value = settings.connections || 8; $('#speed-limit').value = settings.speedLimitKbps || 0; $('#settings-error').hidden = true; showDialog('#settings-dialog'); }
 function renderScheduler() { const downloads = state.downloads.filter(d => statusOf(d) === 'scheduled').sort((a,b) => new Date(a.scheduledAt) - new Date(b.scheduledAt)); const list = $('#scheduled-list'); list.replaceChildren(); if (!downloads.length) list.append(element('p','field-help','No scheduled downloads.')); for (const d of downloads) { const row = element('div','scheduled-item'); const name = element('span','',d.filename); name.title = d.filename; row.append(name,element('time','',date(d.scheduledAt))); list.append(row); } }
 function openScheduler() { renderScheduler(); showDialog('#scheduler-dialog'); }
 function connectedBrowsersText(info) { return (info.connectedBrowsers || []).map(b => { const ext = (b.extensions && b.extensions[0]) || (b.extensionId ? { id: b.extensionId, version: b.extensionVersion } : null); return ext ? `${b.browser} connected (extension ${ext.id}${ext.version ? ` v${ext.version}` : ''})` : `${b.browser} connected`; }).join(', '); }
@@ -819,7 +830,7 @@ $('#resume-selected').addEventListener('click',() => { const d = selected(); if 
 const detailDownload = () => state.downloads.find(d => d.id === detailId);
 $('#detail-open').addEventListener('click',() => performAction(detailDownload(),'open')); $('#detail-folder').addEventListener('click',() => performAction(detailDownload(),'reveal')); $('#detail-stop').addEventListener('click',() => performAction(detailDownload(),'pause')); $('#detail-cancel').addEventListener('click',() => performAction(detailDownload(),'cancel')); $('#detail-resume').addEventListener('click',() => { const d = detailDownload(); performAction(d,d && ['failed','cancelled'].includes(statusOf(d)) ? 'retry' : 'resume'); });
 $('#toggle-details').addEventListener('click',async() => { const details = $('#connection-details'); details.hidden = !details.hidden; document.body.classList.toggle('details-collapsed',details.hidden); $('#toggle-details').textContent = details.hidden ? '>> Show details' : '<< Hide details'; if(progressMode)try{await call('resizeProgress',{expanded:!details.hidden});}catch(error){notify(messageOf(error),true);} });
-for (const tab of ['status','speed','completion']) $(`#tab-${tab}`).addEventListener('click',() => setDetailTab(tab));
+for (const tab of ['status','speed','completion','checksum']) $(`#tab-${tab}`).addEventListener('click',() => setDetailTab(tab));
 $('#detail-speed-form').addEventListener('submit',async event => { event.preventDefault(); $('#detail-speed-error').hidden = true; try { await call('settings',{speedLimitKbps:Number($('#detail-speed-limit').value)}); await refresh(); notify('Global speed limit saved.'); } catch (error) { $('#detail-speed-error').textContent = messageOf(error); $('#detail-speed-error').hidden = false; } });
 $('#completion-form').addEventListener('submit',async event => { event.preventDefault(); try { await call('settings',{notifyOnComplete:$('#notify-complete').checked,revealOnComplete:$('#reveal-complete').checked}); await refresh(); $('#completion-result').textContent = ' Saved.'; } catch (error) { $('#completion-result').textContent = ` ${messageOf(error)}`; } });
 $('#scheduler-start').addEventListener('click',commands.resumeAll); $('#scheduler-stop').addEventListener('click',commands.pauseAll); $('#schedule-new').addEventListener('click',() => { $('#scheduler-dialog').close(); const future = new Date(Date.now() + 3600000); openAdd('',new Date(future.getTime() - future.getTimezoneOffset() * 60000).toISOString().slice(0,16)); });
@@ -874,6 +885,7 @@ $('#add-form').addEventListener('submit',async event => {
     if (rawUrl.includes('list=') && (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be'))) {
       const plRes = await window.promptPlaylistVideos(rawUrl);
       if (!plRes || !plRes.urls || plRes.urls.length === 0) return;
+      chosenFormat = plRes;
       $('#download-urls').value = plRes.urls.join(String.fromCharCode(10));
       if ($('#download-category')) {
         $('#download-category').value = plRes.isAudio ? 'Audio' : 'Video';
@@ -881,13 +893,14 @@ $('#add-form').addEventListener('submit',async event => {
     } else if (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be')) {
       const q = await window.promptVideoQuality(rawUrl);
       if (!q) return;
+      chosenFormat = q;
       if ($('#download-category')) {
         $('#download-category').value = q.isAudio ? 'Audio' : 'Video';
       }
     } else if ($('#download-category')) {
       const pureUrl = rawUrl.split('?')[0].split('#')[0];
       const ext = (pureUrl.split('.').pop() || '').toLowerCase();
-      if (['zip', 'rar', '7z', 'tar', 'gz', 'iso'].includes(ext)) $('#download-category').value = 'Compressed';
+      if (['zip', 'rar', '7z', 'tar', 'gz', 'iso'].includes(ext)) $('#download-category').value = 'Archives';
       else if (['pdf', 'docx', 'doc', 'xlsx', 'pptx', 'txt'].includes(ext)) $('#download-category').value = 'Documents';
       else if (['exe', 'msi', 'apk', 'dmg', 'deb'].includes(ext)) $('#download-category').value = 'Programs';
       else if (['mp4', 'mkv', 'webm', 'flv', 'avi'].includes(ext)) $('#download-category').value = 'Video';
@@ -913,6 +926,8 @@ $('#add-form').addEventListener('submit',async event => {
     if (filenameError) throw new Error(filenameError);
     if (rememberInput.checked && selectedCategory && directory) await call('settings',{categoryDirectories:{...state.settings.categoryDirectories,[selectedCategory]:directory}});
     const data = {...(filename ? {filename} : {}),...(scheduledAt ? {scheduledAt} : {}),...(directory ? {directory} : {}),...(selectedCategory ? {category:selectedCategory} : {}),description,queueOnly:event.submitter?.dataset.queueOnly === 'true'};
+    if (chosenFormat?.format) data.youtubeFormat = chosenFormat.format;
+    if (chosenFormat?.isAudio) { data.youtubeFormat = data.youtubeFormat || 'audio'; data.outputFormat = 'mp3'; }
     const ids = pendingReviewId ? await call('review',{id:pendingReviewId,...data}) : await call('add',{urls,...data});
     pendingReviewId = null; $('#add-dialog').close(); setView('all'); await refresh();
     if (!data.queueOnly && !scheduledAt && ids?.length === 1) {
@@ -971,7 +986,7 @@ async function start() { try { await refresh(); window.applyPreventSleep?.(); if
             laterBtn.addEventListener('click', () => $('#update-dialog').close());
             const installBtn = element('button', 'button primary', 'Update Now');
             installBtn.type = 'button'; installBtn.id = 'btn-install-now';
-            installBtn.style.background = '#16a34a'; installBtn.style.borderColor = '#15803d'; installBtn.style.fontWeight = '600';
+            installBtn.style.fontWeight = '600';
             installBtn.addEventListener('click', async () => {
               installBtn.disabled = true;
               installBtn.textContent = 'Downloading...';
@@ -1032,16 +1047,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const tabChecksum = document.getElementById("tab-checksum");
   const panelChecksum = document.getElementById("checksum-panel");
   if (tabChecksum && panelChecksum) {
-    tabChecksum.addEventListener("click", () => {
-      document.querySelectorAll("#details-dialog [role=tab]").forEach(t => {
-        t.classList.remove("active-tab");
-        t.setAttribute("aria-selected", "false");
-      });
-      document.querySelectorAll("#details-dialog [role=tabpanel]").forEach(p => p.hidden = true);
-      tabChecksum.classList.add("active-tab");
-      tabChecksum.setAttribute("aria-selected", "true");
-      panelChecksum.hidden = false;
-    });
+    // Tab switching (including Checksum) is handled by setDetailTab above.
 
     const btnCalc = document.getElementById("btn-calc-hash");
     const hashAlgo = document.getElementById("hash-algo");
@@ -1050,6 +1056,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const hashStatus = document.getElementById("hash-match-status");
 
     btnCalc?.addEventListener("click", async () => {
+      if (btnCalc.disabled) return;
+      btnCalc.disabled = true;
+      try { await calculateHash(); } finally { btnCalc.disabled = false; }
+    });
+    async function calculateHash() {
       const activeDownload = detailDownload();
       const targetPath = activeDownload?.path || activeDownload?.targetPath;
       if (!targetPath) {
@@ -1064,7 +1075,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } catch (err) {
         hashResult.value = "Failed: " + (err.message || err);
       }
-    });
+    }
 
     function verifyMatch() {
       const expected = hashCompare.value.trim().toLowerCase();

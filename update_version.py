@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Bump ST Download Manager to a new version (single source of truth).
+"""Bump ST Download Manager to a new version everywhere it is recorded.
 
-Usage: python3 update_version.py 0.1.7
+Usage: python3 update_version.py 0.1.12
 
-Updates package.json, package-lock.json, extension/manifest.json and
-extension/manifest.firefox.json. The desktop app reads its version from
-package.json at runtime (app.getVersion()), so no source file carries a
-hardcoded version. Every step is verified: if a file is missing or its
-version does not change as expected, the script exits non-zero instead
-of printing success.
+Updates package.json, package-lock.json (both fields), both extension
+manifests, the extension background.js fallback version, README.md and
+docs/index.html download links/labels. Paths resolve from this script's
+directory, not the caller's cwd. Every file is read and verified before
+anything is written, so a failure never leaves a half-bumped tree.
+CHANGELOG.md is history and is never rewritten.
 """
 
 import json
@@ -16,50 +16,69 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent
+SEMVER = re.compile(r"\d+\.\d+\.\d+")
+
 
 def fail(message):
     print(f"[FAIL] {message}", file=sys.stderr)
     sys.exit(1)
 
 
-def bump_json(path, new_version):
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    old = data.get("version")
-    if old is None:
-        fail(f"{path}: no top-level 'version' field")
-    if old == new_version:
-        print(f"  [=] {path} already at {new_version}")
-        return
-    data["version"] = new_version
-    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"  [OK] {path}: {old} -> {new_version}")
-
-
 def main():
-    if len(sys.argv) != 2 or not re.fullmatch(r"\d+\.\d+\.\d+", sys.argv[1].strip()):
-        print("Usage: python3 update_version.py <new_version>  (e.g. 0.1.7)", file=sys.stderr)
+    if len(sys.argv) != 2 or not SEMVER.fullmatch(sys.argv[1].strip()):
+        print("Usage: python3 update_version.py <new_version>  (e.g. 0.1.12)", file=sys.stderr)
         sys.exit(1)
     new_version = sys.argv[1].strip()
     print(f"[*] Bumping ST Download Manager to {new_version}")
 
-    bump_json("package.json", new_version)
-    # package-lock.json carries the version twice (root package + packages[""]).
-    lock = Path("package-lock.json")
-    lock_text = lock.read_text(encoding="utf-8")
-    updated, count = re.subn(r'"version": "\d+\.\d+\.\d+"', f'"version": "{new_version}"', lock_text, count=2)
+    # Phase 1: read and prepare every change; write nothing yet.
+    prepared = {}
+
+    for name in ("package.json", "extension/manifest.json", "extension/manifest.firefox.json"):
+        path = ROOT / name
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if "version" not in data:
+            fail(f"{name}: no top-level 'version' field")
+        data["version"] = new_version
+        prepared[path] = json.dumps(data, indent=2) + "\n"
+
+    lock = ROOT / "package-lock.json"
+    lock_text, count = re.subn(r'"version": "\d+\.\d+\.\d+"', f'"version": "{new_version}"',
+                               lock.read_text(encoding="utf-8"), count=2)
     if count != 2:
         fail("package-lock.json: expected 2 top-level version fields")
-    lock.write_text(updated, encoding="utf-8")
-    print(f"  [OK] package-lock.json -> {new_version}")
+    prepared[lock] = lock_text
 
-    bump_json("extension/manifest.json", new_version)
-    bump_json("extension/manifest.firefox.json", new_version)
+    background = ROOT / "extension/background.js"
+    bg_text, count = re.subn(r"(getManifest\?\.\(\)\.version \|\| ')\d+\.\d+\.\d+(')",
+                             rf"\g<1>{new_version}\g<2>", background.read_text(encoding="utf-8"))
+    if count != 1:
+        fail("extension/background.js: fallback version not found")
+    prepared[background] = bg_text
 
-    # Verify: re-read every file and confirm the new version stuck.
-    for path in ("package.json", "extension/manifest.json", "extension/manifest.firefox.json"):
-        actual = json.loads(Path(path).read_text(encoding="utf-8"))["version"]
+    for name in ("README.md", "docs/index.html"):
+        path = ROOT / name
+        text = path.read_text(encoding="utf-8")
+        updated = re.sub(r"releases/download/v\d+\.\d+\.\d+/", f"releases/download/v{new_version}/", text)
+        updated = re.sub(r"ST\.Download\.Manager-Windows-\d+\.\d+\.\d+\.exe",
+                         f"ST.Download.Manager-Windows-{new_version}.exe", updated)
+        updated = re.sub(r"\(v\d+\.\d+\.\d+\)", f"(v{new_version})", updated)
+        updated = re.sub(r'(data-bind="version">)v\d+\.\d+\.\d+(<)', rf"\g<1>v{new_version}\g<2>", updated)
+        prepared[path] = updated
+
+    # Phase 2: write all, then verify by re-reading.
+    for path, content in prepared.items():
+        path.write_text(content, encoding="utf-8")
+        print(f"  [OK] {path.relative_to(ROOT)} -> {new_version}")
+
+    for name in ("package.json", "extension/manifest.json", "extension/manifest.firefox.json"):
+        actual = json.loads((ROOT / name).read_text(encoding="utf-8"))["version"]
         if actual != new_version:
-            fail(f"{path}: version is {actual}, expected {new_version}")
+            fail(f"{name}: version is {actual}, expected {new_version}")
+    for name in ("README.md", "docs/index.html", "extension/background.js"):
+        if new_version not in (ROOT / name).read_text(encoding="utf-8"):
+            fail(f"{name}: new version not present after write")
     print(f"\n[SUCCESS] ST Download Manager is now at {new_version}")
 
 

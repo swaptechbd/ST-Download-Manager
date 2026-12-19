@@ -2,6 +2,11 @@
 // progress window). Repeated updates must never steal focus.
 function showProgress(window, { focus = true } = {}) {
   if(window.isDestroyed())return;
+  if (!focus) {
+    // Existing window, background update: never restore/raise/steal z-order.
+    if (window.isVisible && !window.isVisible()) window.showInactive?.();
+    return;
+  }
   if(window.isMinimized())window.restore();
   window.show();
   // moveTop changes z-order even when Windows declines an ordinary focus

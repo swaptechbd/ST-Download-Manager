@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet('Chrome','Edge','Brave','Opera','Firefox')][string]$Browser = 'Chrome',
+  [ValidateSet('Chrome','Edge','Brave','Opera','Opera GX','Firefox')][string]$Browser = 'Chrome',
   [Parameter(Mandatory=$true)][string]$ExtensionId,
   [string]$HostPath = (Join-Path $PSScriptRoot 'native-host.exe')
 )
@@ -12,7 +12,7 @@ if ($Browser -eq 'Firefox') {
 $hostName = 'com.swaptech.stdownloadmanager'
 $installDirectory = Join-Path $env:APPDATA 'ST Download Manager\NativeMessaging'
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
-$manifestName = if ($Browser -eq 'Opera') { 'Chrome' } else { $Browser }
+$manifestName = if ($Browser -eq 'Opera' -or $Browser -eq 'Opera GX') { 'Chrome' } else { $Browser }
 $manifestPath = Join-Path $installDirectory "$manifestName.json"
 $manifest = [ordered]@{ name=$hostName; description='ST Download Manager browser bridge'; path=$resolvedHost; type='stdio' }
 if ($Browser -eq 'Firefox') { $manifest.allowed_extensions = @($ExtensionId); $key = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName" }
@@ -20,8 +20,18 @@ elseif ($Browser -eq 'Edge') { $manifest.allowed_origins = @("chrome-extension:/
 elseif ($Browser -eq 'Brave') { $manifest.allowed_origins = @("chrome-extension://$ExtensionId/"); $key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName" }
 else { $manifest.allowed_origins = @("chrome-extension://$ExtensionId/"); $key = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName" }
 $priorContent = if (Test-Path -LiteralPath $manifestPath) { Get-Content -LiteralPath $manifestPath -Raw } else { $null }
-# H16: allowed_origins is exactly this extension. Uninstalled extensions
-# keep no access; the desktop rescan prunes stale origins the same way.
+# Chrome/Opera/Opera GX share Chrome.json: merge with existing origins so
+# registering one browser never wipes another browser's extension access
+# (the "native messaging host is forbidden" bug). The desktop rescan prunes
+# origins only on positive proof of removal.
+if ($Browser -ne 'Firefox' -and $priorContent) {
+  try {
+    $prior = $priorContent | ConvertFrom-Json
+    $merged = @($prior.allowed_origins) + @($manifest.allowed_origins) |
+      Where-Object { $_ -match '^chrome-extension://[a-p]{32}/$' } | Select-Object -Unique
+    $manifest.allowed_origins = @($merged)
+  } catch { }
+}
 $newContent = $manifest | ConvertTo-Json -Depth 5
 if (Test-Path -LiteralPath $manifestPath) {
   if ((Get-Content -LiteralPath $manifestPath -Raw).Trim() -ne $newContent.Trim()) {

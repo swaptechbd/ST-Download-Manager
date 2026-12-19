@@ -20,9 +20,13 @@ jobs:
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $expected = "v$($pkg.version)"
-          if ($env:GITHUB_REF_NAME -ne $expected) {
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $expected) {
             throw "Tag $env:GITHUB_REF_NAME does not match package.json version $expected. Bump the version first (python3 update_version.py <version>)."
           }
+          $ytHash = (Get-FileHash tools/yt-dlp.exe -Algorithm SHA256).Hash.ToLower()
+          $doc = Get-Content THIRD-PARTY.md -Raw
+          if (-not $doc.Contains($ytHash)) { throw "tools/yt-dlp.exe SHA-256 $ytHash is not the hash documented in THIRD-PARTY.md" }
+          if ($pkg.build.nsis.artifactName -ne 'ST.Download.Manager-Setup.exe') { throw 'NSIS artifactName drifted from the updater contract' }
       - run: npm ci
       - name: Ensure Electron Binary is Downloaded
         run: node node_modules/electron/install.js
@@ -50,14 +54,26 @@ jobs:
       - name: Create SHA-256 file
         shell: powershell
         run: |
-          Get-ChildItem release/*.exe | ForEach-Object {
+          Get-ChildItem release/*.exe | Sort-Object Name | ForEach-Object {
             (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + '  ' + $_.Name
           } | Set-Content release/SHA256SUMS.txt
           Get-Content release/SHA256SUMS.txt
+      # Draft first, upload every asset, then publish: the in-app updater
+      # must never see a latest tag whose Setup/SHA256SUMS are still 404.
       - uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          draft: true
+          name: ST Download Manager ${{ github.ref_name }}
+          generate_release_notes: true
           files: |
-            release/*.exe
+            release/ST.Download.Manager-Setup.exe
+            release/ST.Download.Manager-Windows-*.exe
             release/SHA256SUMS.txt
           fail_on_unmatched_files: true
+      - name: Publish release after assets are uploaded
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit $env:GITHUB_REF_NAME --draft=false --latest

@@ -22,7 +22,7 @@ test('HLS rejects unsupported formats and selects the associated audio group', (
   assert.throws(() => parseHls('#EXTM3U\n#EXT-X-BYTERANGE:100@0\na.ts\n#EXT-X-ENDLIST', 'https://example.com/a'), /byte-range/);
   const paired = parseHls('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=3,AUDIO="sound"\nv.m3u8', 'https://example.com/a');
   assert.equal(paired.variants[0].audioUrl,'https://example.com/audio.m3u8');
-  assert.deepEqual(scopedHeaders({ cookie: 'private', authorization: 'Bearer private', referer: 'https://page.test' }, 'https://a.test/a', 'https://b.test/b'), { referer: 'https://page.test' });
+  assert.deepEqual(scopedHeaders({ cookie: 'private', authorization: 'Bearer x', referer: 'https://page.test' }, 'https://a.test/a', 'https://b.test/b'), {});
 });
 test('HLS VOD downloads in parallel, resumes completed segments, and assembles exact byte order', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'awesome-hls-test-'));

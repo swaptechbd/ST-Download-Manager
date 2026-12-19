@@ -1,62 +1,5 @@
 
-function getCategoryForFilename(filename, customExtensions = {}) {
-  const ext = (filename.split(".").pop() || "").toLowerCase();
-  for (const [cat, exts] of Object.entries(customExtensions)) {
-    const list = Array.isArray(exts) ? exts : String(exts).split(/[,\s]+/);
-    if (list.map(e => e.replace(/^\./, "").toLowerCase()).includes(ext)) return cat;
-  }
-  const defaults = {
-    Compressed: ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"],
-    Documents: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt"],
-    Music: ["mp3", "wav", "flac", "aac", "ogg", "m4a"],
-    Programs: ["exe", "msi", "bat", "cmd", "sh", "apk", "dmg"],
-    Video: ["mp4", "mkv", "avi", "mov", "flv", "webm", "ts"]
-  };
-  for (const [cat, exts] of Object.entries(defaults)) {
-    if (exts.includes(ext)) return cat;
-  }
-  return "Other";
-}
-
-function getSiteCredentials(targetUrl, siteLogins = []) {
-  try {
-    const u = new URL(targetUrl);
-    for (const entry of siteLogins) {
-      if (entry.pattern && u.hostname.includes(entry.pattern)) {
-        return { username: entry.username, password: entry.password };
-      }
-    }
-  } catch (_) {}
-  return null;
-}
-
-
-async function ensureActualMp3(filePath) {
-  if (!filePath || typeof filePath !== 'string' || !filePath.toLowerCase().endsWith('.mp3')) return filePath;
-  const tempPath = filePath + '.raw.tmp';
-  try {
-    if (!await fs.stat(filePath).then(() => true).catch(() => false)) return filePath;
-    await fs.rename(filePath, tempPath);
-    const exe = typeof ffmpegPath === 'string' ? ffmpegPath.replace('app.asar', 'app.asar.unpacked') : 'ffmpeg';
-    await new Promise((resolve, reject) => {
-      const proc = spawn(exe, ['-y', '-i', tempPath, '-vn', '-acodec', 'libmp3lame', '-q:a', '2', filePath], {
-        windowsHide: true,
-        stdio: 'ignore'
-      });
-      proc.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg failed')));
-      proc.on('error', reject);
-    });
-    await fs.unlink(tempPath).catch(() => {});
-  } catch (err) {
-    if (await fs.stat(tempPath).then(() => true).catch(() => false)) {
-      await fs.rename(tempPath, filePath).catch(() => {});
-    }
-  }
-  return filePath;
-}
-
 import ffmpegPath from 'ffmpeg-static';
-import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -122,7 +65,7 @@ export class DownloadEngine extends EventEmitter {
     this.dataDirectory = dataDirectory;
     this.statePath = path.join(dataDirectory, 'downloads.json');
     this.partsDirectory = path.join(dataDirectory, 'parts');
-    this.settings = { defaultDirectory: downloadDirectory, maxConcurrent: 3, connections: 8, speedLimitKbps: 0, categoryDirectories: {}, categoryExtensions: {}, siteLogins: [], proxy: { enabled: false, url: "" }, notifyOnComplete: true, revealOnComplete: false, confirmBrowserDownloads: true, startWithWindows: true };
+    this.settings = { defaultDirectory: downloadDirectory, maxConcurrent: 3, connections: 8, speedLimitKbps: 0, categoryDirectories: {}, notifyOnComplete: true, revealOnComplete: false, confirmBrowserDownloads: true, startWithWindows: true };
     this.downloads = [];
     this.jobs = new Map();
     this.persistChain = Promise.resolve();
@@ -135,8 +78,31 @@ export class DownloadEngine extends EventEmitter {
   async init() {
     await fs.mkdir(this.dataDirectory, { recursive: true });
     await fs.mkdir(this.partsDirectory, { recursive: true });
-    try {
-      const state = JSON.parse(await fs.readFile(this.statePath, 'utf8'));
+    let rawState = null;
+    try { rawState = await fs.readFile(this.statePath, 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw new Error(`Could not load download history: ${error.message}`); }
+    if (rawState !== null) {
+      let state = null;
+      try { state = JSON.parse(rawState); } catch { state = null; }
+      if (!state || typeof state !== 'object' || Array.isArray(state) || !Array.isArray(state.downloads)
+        || (state.settings !== undefined && (typeof state.settings !== 'object' || Array.isArray(state.settings)))) {
+        // Corrupt or wrong-shape history must not brick startup: restore
+        // the backup, else start empty and keep the corrupt file aside.
+        let restored = null;
+        try {
+          const backup = JSON.parse(await fs.readFile(`${this.statePath}.bak`, 'utf8'));
+          if (backup && Array.isArray(backup.downloads)) restored = backup;
+        } catch { /* no usable backup */ }
+        if (restored) {
+          state = restored;
+          await fs.copyFile(`${this.statePath}.bak`, this.statePath).catch(() => {});
+        } else {
+          const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
+          await fs.rename(this.statePath, `${this.statePath}.corrupt-${stamp}`).catch(() => {});
+          state = { downloads: [], settings: {} };
+        }
+      }
+      try {
       this.updateSettings(state.settings || {}, false);
       this.downloads = (state.downloads || []).map(d => ({ ...d, status: TRANSIENT.has(d.status) ? 'paused' : d.status, speed: 0 }));
       // H2: after a restart the SABR session and the auth headers are gone
@@ -157,7 +123,8 @@ export class DownloadEngine extends EventEmitter {
           d.error = 'This download cannot resume after a restart: its saved sign-in headers were not stored. Re-add it from the browser to download it again.';
         }
       }
-    } catch (error) { if (error.code !== 'ENOENT') throw new Error(`Could not load download history: ${error.message}`); }
+      } catch (error) { throw new Error(`Could not load download history: ${error.message}`); }
+    }
     this.timer = setInterval(() => this.tick(), this.tickMs);
     this.timer.unref();
     this.tick();
@@ -177,12 +144,15 @@ export class DownloadEngine extends EventEmitter {
     // the download, so init() can declare it non-resumable explicitly.
     const content = JSON.stringify({ version: 1, settings: this.settings, downloads: this.downloads.map(d => ({ ...d, headers: undefined, sabr: undefined,
       sabrSessionLost: (d.sabrSessionLost || d.sabr) ? true : undefined,
-      authHeadersLost: (d.authHeadersLost || d.headers?.cookie || d.headers?.authorization) ? true : undefined })) }, null, 2);
+      authHeadersLost: (d.authHeadersLost || d.headers?.cookie || d.headers?.authorization || d.headers?.referer || d.headers?.origin) ? true : undefined })) }, null, 2);
     this.persistChain = this.persistChain.catch(() => {}).then(async () => {
       const temp = `${this.statePath}.tmp`;
       await fs.mkdir(path.dirname(this.statePath), { recursive: true });
-      await fs.writeFile(temp, content, { mode: 0o600 });
+      const handle = await fs.open(temp, 'w', 0o600);
+      try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
       await fs.rename(temp, this.statePath);
+      // Keep a recovery copy of every good state write.
+      await fs.copyFile(this.statePath, `${this.statePath}.bak`).catch(() => {});
     });
     return this.persistChain;
   }
@@ -218,7 +188,7 @@ export class DownloadEngine extends EventEmitter {
     const source = urls || (url ? [url] : []);
     if (!Array.isArray(source) || !source.length || source.length > 500) throw new Error('Add between 1 and 500 download URLs.');
     const normalized = source.map(validUrl);
-    if(youtubeFormat!==undefined&&(!/^(?:audio:)?[\w-]+(?:\+[\w-]+)?$/.test(youtubeFormat)||youtubeFormat.length>80||normalized.some(u=>!youtubeUrl(u))))throw new Error('Invalid YouTube format.');
+    if(youtubeFormat!==undefined&&(!/^(?:audio(?::[\w-]+)?|height:\d{3,4}|[\w-]+(?:\+[\w-]+)?)$/.test(youtubeFormat)||youtubeFormat.length>80||normalized.some(u=>!youtubeUrl(u))))throw new Error('Invalid YouTube format.');
     if(outputFormat!==undefined&&!['mp4','mp3'].includes(outputFormat))throw new Error('Invalid output format.');
     const sabrSession=sabr===undefined?undefined:normalizeSabrSession(sabr);
     if(sabrSession&&normalized.length!==1)throw new Error('A SABR session requires exactly one YouTube stream.');
@@ -249,7 +219,7 @@ export class DownloadEngine extends EventEmitter {
     this.changed(); this.tick();
     return added.map(d => d.id);
   }
-  async reviewDownload({ id, filename, directory, category, description = '', queueOnly = false, scheduledAt } = {}) {
+  async reviewDownload({ id, filename, directory, category, description = '', queueOnly = false, scheduledAt, youtubeFormat, outputFormat } = {}) {
     const d = this.downloads.find(d => d.id === id);
     if (!d?.needsReview || this.jobs.has(id)) throw new Error('This download is not waiting for confirmation.');
     if (directory !== undefined && (typeof directory !== 'string' || !path.isAbsolute(directory))) throw new Error('Choose an absolute save folder.');
@@ -257,6 +227,14 @@ export class DownloadEngine extends EventEmitter {
     if (typeof description !== 'string' || description.length > 4096) throw new Error('Description is too long.');
     const when = scheduledAt ? new Date(scheduledAt).getTime() : null;
     if (when !== null && !Number.isFinite(when)) throw new Error('Invalid scheduled time.');
+    if (youtubeFormat !== undefined) {
+      if (!/^(?:audio(?::[\w-]+)?|height:\d{3,4}|[\w-]+(?:\+[\w-]+)?)$/.test(youtubeFormat) || youtubeFormat.length > 80) throw new Error('Invalid YouTube format.');
+      d.youtubeFormat = youtubeFormat;
+    }
+    if (outputFormat !== undefined) {
+      if (!['mp4', 'mp3'].includes(outputFormat)) throw new Error('Invalid output format.');
+      d.outputFormat = outputFormat;
+    }
     if (filename) { d.explicitFilename ||= filename !== d.filename; d.filename = safeFilename(filename); }
     if (category) { d.category = category; d.explicitCategory = true; }
     if (directory) d.directory = path.resolve(directory);
@@ -330,7 +308,7 @@ export class DownloadEngine extends EventEmitter {
     if(youtubeUrl(d.url)) {
       const dir=path.join(this.partsDirectory,d.id);await fs.mkdir(dir,{recursive:true});
       d.kind='youtube';d.resumable=true;d.connections=1;
-      const result=await downloadYoutube({url:d.url,formatKey:d.youtubeFormat,directory:dir,signal,speedLimitKbps:this.settings.speedLimitKbps,onMetadata:choice=>{d.filename=safeFilename(choice.title+'.'+choice.outputFormat);d.duration=choice.duration;this.changed();},onProgress:p=>{Object.assign(d,p);d.segments=[{start:0,end:p.total?p.total-1:null,downloaded:p.downloaded}];this.changed();}});
+      const result=await downloadYoutube({url:d.url,formatKey:d.youtubeFormat,directory:dir,signal,speedLimitKbps:this.settings.speedLimitKbps?Math.max(1,Math.floor(this.settings.speedLimitKbps/Math.max(1,this.jobs.size))):0,onMetadata:choice=>{d.filename=safeFilename(choice.title+'.'+choice.outputFormat);d.duration=choice.duration;this.changed();},onProgress:p=>{Object.assign(d,p);d.segments=[{start:0,end:p.total?p.total-1:null,downloaded:p.downloaded}];this.changed();}});
       d.filename=safeFilename(result.choice.title+'.'+result.choice.outputFormat);
       d.duration=result.choice.duration;d.category=result.choice.outputFormat==='mp3'?'Audio':'Video';
       d.total=d.downloaded=result.size;d.estimated=false;
@@ -566,6 +544,7 @@ export class DownloadEngine extends EventEmitter {
       for await (const chunk of watchedChunks(response, { signal })) {
         signal.throwIfAborted();
         if (expected !== null && received + chunk.length > expected) throw failure('Server sent more bytes than advertised.');
+        if (received + chunk.length > MAX_DOWNLOAD_BYTES) throw failure(`Download exceeds the ${MAX_DOWNLOAD_BYTES}-byte download limit.`);
         await this.throttle(chunk.length, signal);
         // H3: out.write() appends; writeFile() would replace the file
         // on every chunk and keep only the last one.
@@ -592,6 +571,9 @@ export class DownloadEngine extends EventEmitter {
       const output=await convertMedia(dir,files,d.outputFormat,signal);
       d.filename=safeFilename(d.filename.replace(/\.[^.]+$/,'')+'.'+d.outputFormat);
       if(!d.explicitCategory)d.category=d.outputFormat==='mp3'?'Audio':'Video';
+      // The converted file legitimately differs in size from the source:
+      // the source total/hash no longer apply to it.
+      d.total=null; d.expectedHash=null;
       return this.assemble(d,dir,signal,[output],true);
     }
     // C7: the parts must add up to the advertised total before anything
@@ -608,18 +590,12 @@ export class DownloadEngine extends EventEmitter {
     // M2: the destination disk must hold the assembled file.
     await this.assertFreeSpace(d.directory, partsBytes);
     await fs.mkdir(d.directory, { recursive: true });
-    // Exclusive creation prevents collision with user files or another download.
-    let destination;
-    for (let n = 0; n < 10000; n++) {
-      const ext = path.extname(d.filename), base = path.basename(d.filename, ext);
-      destination = path.join(d.directory, n ? `${base} (${n})${ext}` : d.filename);
-      try { const claim = await fs.open(destination, 'wx'); await claim.close(); break; } catch (e) { if (e.code !== 'EEXIST') throw e; destination = null; }
-    }
-    if (!destination) throw new Error('Could not choose a free output filename.');
-    // M2: assemble into a temporary file in the same directory, fsync it,
-    // then rename -- so a crash mid-assemble never leaves a partial file
-    // under the final name, and the rename itself is atomic.
-    const tempDestination = `${destination}.${d.id}.tmp`;
+    // Assemble into a short-suffixed temporary file in the same directory,
+    // fsync it, then claim the final name by renaming. The final name is
+    // never created empty first, so a crash mid-assemble leaves no
+    // 0-byte file under the real name; a name collision retries with the
+    // next " (n)" suffix instead of overwriting a user file.
+    const tempDestination = path.join(d.directory, `.st-${d.id.slice(0, 8)}.tmp`);
     await fs.rm(tempDestination, { force: true });
     let complete = false, out;
     try {
@@ -637,15 +613,28 @@ export class DownloadEngine extends EventEmitter {
       // C7: when the server published a hash, the assembled bytes must
       // match it before the file is given its final name.
       if (d.expectedHash) await verifyFileHash(tempDestination, d.expectedHash);
-      await fs.rename(tempDestination, destination);
+      let destination = null;
+      for (let n = 0; n < 10000 && !destination; n++) {
+        const ext = path.extname(d.filename), base = path.basename(d.filename, ext);
+        const candidate = path.join(d.directory, n ? `${base} (${n})${ext}` : d.filename);
+        try { await fs.link(tempDestination, candidate); destination = candidate; }
+        catch (e) {
+          if (e.code === 'EEXIST') continue;
+          // Filesystems without hard links: fall back to rename when free.
+          try { await fs.stat(candidate); continue; } catch { await fs.rename(tempDestination, candidate); destination = candidate; }
+        }
+      }
+      if (!destination) throw new Error('Could not choose a free output filename.');
+      await fs.unlink(tempDestination).catch(() => {});
+      d.path = destination;
       complete = true;
       // The measured size is the honest total (HLS never had one).
       d.total = written; d.downloaded = written;
     } finally {
       if (out) await out.close().catch(() => {});
-      if (!complete) { await fs.unlink(tempDestination).catch(() => {}); await fs.unlink(destination).catch(() => {}); }
+      if (!complete) await fs.unlink(tempDestination).catch(() => {});
     }
-    d.path = destination; d.filename = path.basename(destination); if (d && (d.file || d.destination)) { try { await ensureActualMp3(d.file || d.destination); } catch(e){} } d.status = 'complete';
+    const destination = d.path; d.filename = path.basename(destination); d.status = 'complete';
     d.completedAt = new Date().toISOString();
     await this.persist();
     try { await fs.rm(dir, { recursive: true, force: true }); }
@@ -697,12 +686,14 @@ export class DownloadEngine extends EventEmitter {
           try {
             response = await request(segment.url, { headers: scopedHeaders(headers, plan.source, segment.url), signal: groupSignal, allowPrivateHosts: this.allowPrivateHosts });
             if (response.statusCode !== 200) throw new Error(`HLS segment returned HTTP ${response.statusCode}.`);
+            const segEncoding = response.headers['content-encoding'];
+            if (segEncoding && segEncoding !== 'identity') throw Object.assign(new Error('Server sent a compressed HLS segment; refusing to save it as video.'), { retryable: false });
             const expected = Number(response.headers['content-length']);
             // C6: record the expected size as soon as the server states
             // it, so a later resume can tell a complete segment from a
             // truncated one. Persisted with the segment (see persist()).
             if (Number.isSafeInteger(expected) && expected >= 0) segment.expected = expected;
-            for await (const chunk of watchedChunks(response, { signal: groupSignal })) { groupSignal.throwIfAborted(); await this.throttle(chunk.length, groupSignal); await out.write(chunk); segment.downloaded += chunk.length; d.downloaded += chunk.length; }
+            for await (const chunk of watchedChunks(response, { signal: groupSignal })) { groupSignal.throwIfAborted(); if (d.downloaded + chunk.length > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES}-byte download limit.`), { retryable: false }); await this.throttle(chunk.length, groupSignal); await out.write(chunk); segment.downloaded += chunk.length; d.downloaded += chunk.length; }
             if (Number.isFinite(expected) && expected !== segment.downloaded) throw new Error('Incomplete HLS segment.');
             await out.sync(); await out.close();
             await fs.rename(temp, path.join(dir, `${i}.part`)); segment.done = true;
@@ -765,7 +756,7 @@ export class DownloadEngine extends EventEmitter {
       d.downloaded += kept;
       return { start: 0, end: info.total === null ? null : info.total - 1, downloaded: kept };
     }));
-    d.status='downloading';d.connections=2;this.changed();
+    d.status='downloading';d.connections=2;await this.persist();this.changed();
     let last=0,at=Date.now();const timer=setInterval(()=>{const now=Date.now();d.speed=(d.downloaded-last)*1000/Math.max(1,now-at);last=d.downloaded;at=now;this.changed();},this.tickMs);
     const siblings=new AbortController(),group=AbortSignal.any([signal,siblings.signal]);
     try {
@@ -860,6 +851,16 @@ export class DownloadEngine extends EventEmitter {
         }
         await fs.rm(discardAudioPath, { force: true }).catch(() => {});
         if (lastError) throw lastError;
+        // A pass that "succeeded" with short tracks must not mux a
+        // truncated file: verify completeness, retry the missing track.
+        const videoNowDone = !hasVideo || await trackComplete(videoPath, videoLength);
+        const audioNowDone = await trackComplete(audioPath, audioLength);
+        const sizeKnown = (!hasVideo || videoLength > 0) && audioLength > 0;
+        if (sizeKnown && !(videoNowDone && audioNowDone)) {
+          if (pass === 2) throw new Error('YouTube sent incomplete tracks; the download could not be completed. Re-add it from the browser to try again.');
+          await delay(1000 * 2 ** pass, undefined, { signal });
+          continue;
+        }
         break;
       }
       if (lastError) throw lastError;

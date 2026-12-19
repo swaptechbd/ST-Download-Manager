@@ -3,6 +3,48 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.12] — 2026-12-19
+
+Total bug-fix release after a full A-to-Z audit. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **White rows truly fixed:** the dark-theme connections table even rows were
+  white with near-white text because the light zebra rule outranked the dark
+  rule in the real CSS cascade. Fixed by specificity, and the theme test now
+  computes the actual cascade winner (it fails on the 0.1.11 CSS). Every
+  surface was audited in both themes: contrast, hover/selected states, toast,
+  marquee, theme toggle, dialogs, quality picker, extension popup.
+- **UI bugs:** checksum tab now opens; category folders append instead of
+  replacing the save folder; Archives auto-category works; wildcard ranges
+  keep direction and cap at 100; hash button cannot double-run; playlist and
+  quality dialogs no longer hang on Esc; progress window no longer steals
+  focus in the background and asks before closing an unfinished download;
+  extended settings load from every entry point.
+- **YouTube picker works:** the chosen quality/audio is now actually passed
+  to the engine (`height:<h>` / `audio` selectors), including review downloads.
+- **Engine:** direct MP3 conversion no longer fails its own size check; gzip
+  HLS segments/playlists are refused instead of saved as video; SABR short
+  tracks are rechecked and retried, redirects stay on googlevideo.com; SSRF
+  ranges completed with DNS pinning; size caps apply to unknown-length
+  bodies; ffmpeg honours cancel with a timeout; corrupt history restores
+  from backup instead of bricking startup; no empty file under the final
+  name; speed limit is shared across YouTube jobs.
+- **Extension/native host:** live extension IDs always win over tombstones
+  (native-host "forbidden" cannot recur that way); failed browser-cancel
+  resumes the browser copy; same-URL different-name downloads both arrive;
+  invalid bridge files fall through; one browser's failure no longer blocks
+  the rest; Opera GX supported; extension version handshake enforced;
+  incognito and .crx downloads are never intercepted; HLS choices stay
+  visible with reasons; authorization retention tightened.
+- **Updater:** launch check added; single-flight installs into a private
+  temp folder; portable builds update with the portable exe; NSIS gets
+  `--updated`; a failed installer start no longer quits the app; body-stall
+  timeouts; the dead electron-updater path is removed.
+- **Packaging:** release is drafted, assets uploaded, then published, so the
+  updater never sees a latest tag with missing files; yt-dlp hash in
+  THIRD-PARTY.md matches the shipped binary and CI asserts it; duplicate
+  packaged copies removed; version bump covers every copy.
+
 ## [0.1.11] — 2026-12-12
 
 - **Dark theme text is readable everywhere:** the connections table in the

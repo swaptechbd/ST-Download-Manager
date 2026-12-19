@@ -88,7 +88,23 @@ export async function downloadSabr({ session, headers = {}, videoPath, audioPath
     await assertPublicUrl(target.href, { signal });
     const merged=new Headers(init.headers||{});
     for(const [name,value] of Object.entries(commonHeaders))if(!merged.has(name))merged.set(name,value);
-    const response=await fetch(input,{...init,headers:merged,redirect:'follow'});
+    // Manual redirects: every hop must stay on googlevideo.com and pass
+    // the SSRF check; fetch redirect:'follow' would happily chase a 302
+    // to 127.0.0.1 with our headers attached.
+    let response, current = String(input);
+    for (let hop = 0; hop <= 5; hop++) {
+      const hopUrl = new URL(current);
+      if (hopUrl.protocol !== 'https:' || !(hopUrl.hostname === 'googlevideo.com' || hopUrl.hostname.endsWith('.googlevideo.com'))) {
+        throw new Error('SABR fetch refused: redirect left googlevideo.com.');
+      }
+      await assertPublicUrl(hopUrl.href, { signal });
+      response = await fetch(current, { ...init, headers: merged, redirect: 'manual' });
+      if (![301, 302, 303, 307, 308].includes(response.status)) break;
+      const location = response.headers.get('location');
+      if (!location || hop === 5) throw new Error('SABR fetch refused: bad or excessive redirects.');
+      await response.body?.cancel().catch(() => {});
+      current = new URL(location, current).href;
+    }
     if(!response.body||!response.ok)return response;
     const body=response.body.pipeThrough(new TransformStream({transform(chunk,controller){networkDownloaded+=chunk.byteLength;report();controller.enqueue(chunk);}}));
     return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});

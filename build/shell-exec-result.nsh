@@ -1,5 +1,5 @@
-!ifndef AWESOME_SHELL_EXEC_RESULT
-!define AWESOME_SHELL_EXEC_RESULT
+!ifndef ST_SHELL_EXEC_RESULT
+!define ST_SHELL_EXEC_RESULT
 !include LogicLib.nsh
 
 ; ExecShellWait does not return a process exit code. Explicitly keep the
@@ -11,14 +11,14 @@
   StrCpy $2 0
   StrCpy $3 0
   !if ${NSIS_PTR_SIZE} > 4
-    !define AWESOME_SHELL_INFO_SIZE 112
+    !define ST_SHELL_INFO_SIZE 112
   !else
-    !define AWESOME_SHELL_INFO_SIZE 60
+    !define ST_SHELL_INFO_SIZE 60
   !endif
-  System::Call '*(&i${AWESOME_SHELL_INFO_SIZE})p.r0'
+  System::Call '*(&i${ST_SHELL_INFO_SIZE})p.r0'
   ; Keep the process handle and suppress shell error dialogs. UAC consent
   ; still appears for runas; the installer handles launch errors itself.
-  System::Call '*$0(i ${AWESOME_SHELL_INFO_SIZE},i 0x440,p $HWNDPARENT,t "${verb}",t $\'${executable}$\',t $\'${arguments}$\',p 0,i 0)'
+  System::Call '*$0(i ${ST_SHELL_INFO_SIZE},i 0x440,p $HWNDPARENT,t "${verb}",t $\'${executable}$\',t $\'${arguments}$\',p 0,i 0)'
   System::Call 'shell32::ShellExecuteExW(p r0)i.r1 ?e'
   Pop $3
   ${If} $1 != 0
@@ -44,6 +44,6 @@
   System::Store L
   Pop ${launchError}
   Pop ${exitCode}
-  !undef AWESOME_SHELL_INFO_SIZE
+  !undef ST_SHELL_INFO_SIZE
 !macroend
 !endif

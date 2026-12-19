@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 
 export function scopedHeaders(headers, source, target) {
   const next = { ...headers };
-  if (new URL(source).origin !== new URL(target).origin) { delete next.cookie; delete next.authorization; delete next.origin; }
+  if (new URL(source).origin !== new URL(target).origin) { delete next.cookie; delete next.authorization; delete next.origin; delete next.referer; }
   return next;
 }
 function attrs(line) {
@@ -45,6 +45,8 @@ export async function fetchPlaylist(url, headers, signal, { allowPrivateHosts = 
   const response = await request(url, { headers, signal, allowPrivateHosts });
   try {
     if (response.statusCode !== 200) throw new Error(`Playlist returned HTTP ${response.statusCode}.`);
+    const encoding = response.headers['content-encoding'];
+    if (encoding && encoding !== 'identity') throw new Error('Server sent a compressed HLS playlist; refusing to parse it.');
     const buffers = []; let length = 0;
     for await (const chunk of response) { length += chunk.length; if (length > 2 * 1024 * 1024) throw new Error('HLS playlist exceeds 2 MiB.'); buffers.push(chunk); }
     return { text: Buffer.concat(buffers).toString('utf8'), url: response.finalUrl };

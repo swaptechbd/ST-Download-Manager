@@ -14,9 +14,15 @@ function validateVideoUrl(value) {
   let parsed;
   try { parsed = new URL(String(value || '')); } catch { throw new Error('Enter a valid video address.'); }
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Video addresses must begin with http:// or https://.');
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host === '::1' || host === '[::1]'
-    || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')
+    || host === '::1' || host === '::' || /^fe[89ab]/.test(host) || /^f[cd]/.test(host)
+    || /^::ffff:(127\.|10\.|192\.168\.|169\.254\.)/.test(host)
+    || /^(127|10|0)\./.test(host) || /^192\.168\./.test(host)
+    || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /^169\.254\./.test(host)
+    || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+    || /^192\.0\.[02]\./.test(host) || /^198\.(1[89]|51)\./.test(host)
+    || /^203\.0\.113\./.test(host) || /^(22[4-9]|23\d|24\d|25[0-5])\./.test(host)) {
     throw new Error('Video addresses must be public web addresses.');
   }
   return parsed.toString();
@@ -58,33 +64,45 @@ function runYtDlpJson(executable, args, { timeoutMs = 30000 } = {}) {
 // M9: recover a corrupt downloads.json from its backup before the engine loads it.
 // Returns { recovered, reset }: reset means both files were unusable and the
 // corrupt file was quarantined so the app can start with an empty history.
+function validHistoryShape(raw) {
+  try {
+    const state = JSON.parse(raw);
+    return Boolean(state && typeof state === 'object' && !Array.isArray(state)
+      && Array.isArray(state.downloads)
+      && (!state.settings || (typeof state.settings === 'object' && !Array.isArray(state.settings))));
+  } catch { return false; }
+}
 async function recoverDownloadHistory(dataDirectory) {
   const statePath = require('node:path').join(dataDirectory, 'downloads.json');
   const backupPath = `${statePath}.bak`;
-  try {
-    const raw = await nodeFsPromises.readFile(statePath, 'utf8');
-    JSON.parse(raw);
-    await nodeFsPromises.copyFile(statePath, backupPath).catch(() => {});
-    return { recovered: false, reset: false };
-  } catch (error) {
+  let raw;
+  try { raw = await nodeFsPromises.readFile(statePath, 'utf8'); }
+  catch (error) {
     if (error.code === 'ENOENT') return { recovered: false, reset: false };
-    if (error instanceof SyntaxError || /Unexpected token|not valid JSON|JSON/i.test(error.message)) {
-      try {
-        const backup = await nodeFsPromises.readFile(backupPath, 'utf8');
-        JSON.parse(backup);
-        await nodeFsPromises.copyFile(backupPath, statePath);
-        return { recovered: true, reset: false };
-      } catch { /* Backup is missing or corrupt too; quarantine below. */ }
-      const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
-      await nodeFsPromises.rename(statePath, `${statePath}.corrupt-${stamp}`).catch(() => {});
-      return { recovered: false, reset: true };
-    }
-    throw error;
+    // Unreadable state file: fall through to backup/quarantine below.
+    raw = null;
   }
+  if (raw !== null && validHistoryShape(raw)) {
+    // Refresh the backup only from a valid, non-empty history: a valid but
+    // empty file must not destroy a good backup.
+    const downloads = JSON.parse(raw).downloads;
+    if (downloads.length) await nodeFsPromises.copyFile(statePath, backupPath).catch(() => {});
+    return { recovered: false, reset: false };
+  }
+  try {
+    const backup = await nodeFsPromises.readFile(backupPath, 'utf8');
+    if (validHistoryShape(backup)) {
+      await nodeFsPromises.copyFile(backupPath, statePath);
+      return { recovered: true, reset: false };
+    }
+  } catch { /* Backup is missing or corrupt too; quarantine below. */ }
+  const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
+  await nodeFsPromises.rename(statePath, `${statePath}.corrupt-${stamp}`).catch(() => {});
+  return { recovered: false, reset: true };
 }
 
 const path = require('node:path');
-const {showProgress,closeCancelledProgress}=require('./progress-window.cjs');
+const {showProgress,needsCloseChoice,shouldCancelReviewOnClose}=require('./progress-window.cjs');
 
 if (process.argv.includes('--native-host')) {
   require('../integration/native-host.cjs').runNativeHost();
@@ -168,9 +186,20 @@ if (process.argv.includes('--native-host')) {
         integrationError = integrationSetup.error; connectionError = integrationError;
         dialog.showMessageBox({ type: 'warning', title: 'Browser integration unavailable', message: 'ST Download Manager started, but browser integration could not be set up.', detail: `${integrationError}\n\nDownloads in the app still work. You can retry from Browser Integration.` }).catch(() => {});
       }
-      const connectBrowsers = async () => {
-        try { connectedBrowsers = await require('./browser-registration.cjs').connectInstalledBrowsers({ dataDirectory: app.getPath('userData'), integrationRoot }); connectionError = integrationError; }
-        catch (error) { connectionError = integrationError ? `${integrationError} ${error.message}` : error.message; }
+      let connectPromise = null;
+      const connectBrowsers = () => {
+        // Single-flight: renderer poll + main poll + dialog open must not
+        // run concurrent scans writing the same native-host manifests.
+        if (!connectPromise) {
+          connectPromise = (async () => {
+            try {
+              connectedBrowsers = await require('./browser-registration.cjs').connectInstalledBrowsers({ dataDirectory: app.getPath('userData'), integrationRoot });
+              const scanErrors = connectedBrowsers.errors || [];
+              connectionError = [integrationError, ...scanErrors.map(e => `${e.browser}: ${e.error}`)].filter(Boolean).join(' ');
+            } catch (error) { connectionError = integrationError ? `${integrationError} ${error.message}` : error.message; }
+          })().finally(() => { connectPromise = null; });
+        }
+        return connectPromise;
       };
       await connectBrowsers();
       // H10: only poll installed browsers while the integration dialog is open;
@@ -180,20 +209,20 @@ if (process.argv.includes('--native-host')) {
       const integration = async () => { await connectBrowsers(); return integrationInfo(); };
       const integrationInfo = () => ({ port: bridge?.port || null, connectedBrowsers, connectionError, extensionName: 'ST Download Manager Integration', extensionVersion: app.getVersion(), extensionPath: path.join(integrationRoot, 'extension'), integrationPath: path.join(integrationRoot, 'integration'), packaged: app.isPackaged, executable: app.getPath('exe') });
       const snapshot = () => ({ ...engine.snapshot(), version: app.getVersion(), integration: integrationInfo() });
-      // C1+C2: one updater only — desktop/updater.cjs. electron-updater is not
-      // installed, so the safe hand-rolled controller is the live path; if the
-      // package is ever added, the electron-updater adapter takes over.
-      let updateController;
-      try {
-        const { autoUpdater } = require('electron-updater');
-        const { createUpdateController } = require('./updater.cjs');
-        updateController = createUpdateController({ autoUpdater, app, dialog, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); }, installUpdate: async () => autoUpdater.quitAndInstall() });
-      } catch {
-        const { createSafeUpdateController } = require('./updater.cjs');
-        updateController = createSafeUpdateController({ app, dialog, shell, spawn: require('node:child_process').spawn, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); } });
-      }
+      // One updater only — the safe hand-rolled controller in
+      // desktop/updater.cjs (no electron-updater path exists).
+      const { createSafeUpdateController } = require('./updater.cjs');
+      const updateController = createSafeUpdateController({ app, dialog, shell, spawn: require('node:child_process').spawn, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); } });
       const { powerSaveBlocker } = require('electron');
       let activeSleepBlockerId = null;
+      let preventSleepWanted = false;
+      // The blocker runs only while a download is actually active, matching
+      // the "Prevent PC from sleeping during downloads" label.
+      const updateSleepBlocker = () => {
+        const active = engine.downloads.some(d => ['downloading', 'connecting', 'assembling'].includes(d.status));
+        if (preventSleepWanted && active && activeSleepBlockerId === null) activeSleepBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+        if ((!preventSleepWanted || !active) && activeSleepBlockerId !== null) { powerSaveBlocker.stop(activeSleepBlockerId); activeSleepBlockerId = null; }
+      };
       // C3: accept a bare path string or { filePath }; the resolved file must
       // belong to a download in this app or sit inside its download folder.
       const resolveDownloadFile = data => {
@@ -212,10 +241,27 @@ if (process.argv.includes('--native-host')) {
         openProgress: async ({id}) => {
           const d=engine.downloads.find(d=>d.id===id); if(!d)throw new Error('Download not found.');
           if(progressWindows.has(id)){showProgress(progressWindows.get(id), { focus: false });return;}
-          const progress=new BrowserWindow({width:580,height:500,minWidth:540,minHeight:460,title:d.filename,icon:appIconPath,backgroundColor:'#f0f0f0',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+          const progress=new BrowserWindow({width:580,height:500,minWidth:540,minHeight:460,title:d.filename,icon:appIconPath,backgroundColor:'#0f172a',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
           progress.setMenu(null);progressWindows.set(id,progress);progressWindowSizes.set(progress,{expanded:{width:580,height:500}});
           if(d.status==='complete'){progress.setMinimumSize(470,270);progress.setSize(480,280);progress.setTitle('Download complete');}
           progress.on('closed',()=>progressWindows.delete(id));
+          progress.on('close',event=>{
+            if(progress.__closeApproved)return;
+            const current=engine.downloads.find(item=>item.id===id);
+            if(shouldCancelReviewOnClose(current)){
+              // Closing an unstarted confirmation dismisses the review.
+              engine.action(id,'remove').catch(()=>{});
+              return;
+            }
+            if(!needsCloseChoice(current))return;
+            event.preventDefault();
+            dialog.showMessageBox(progress,{type:'question',title:'Close download window?',message:'This download is not finished.',detail:'Keep downloading in the background, cancel the download, or stay in this window?',buttons:['Keep downloading','Cancel download','Stay'],defaultId:0,cancelId:2,noLink:true}).then(async result=>{
+              if(result.response===2)return;
+              if(result.response===1)await engine.action(id,'cancel').catch(()=>{});
+              progress.__closeApproved=true;
+              progress.close();
+            }).catch(()=>{});
+          });
           progress.webContents.setWindowOpenHandler(()=>({action:'deny'}));
           progress.webContents.on('will-navigate',event=>event.preventDefault());
           await progress.loadFile(path.join(root,'renderer','index.html'),{query:{progress:id}});
@@ -242,8 +288,12 @@ if (process.argv.includes('--native-host')) {
           } else if (action === 'openWith') {
             if (process.platform !== 'win32') throw new Error('“Open with” is only available on Windows.');
             if (d.status !== 'complete' || !d.path) throw new Error('This download has not finished.');
-            await new Promise((resolve,reject)=>require('node:child_process').execFile(path.join(process.env.SystemRoot||'C:\\Windows','System32','OpenWith.exe'),[d.path],{windowsHide:true},error=>error?reject(error):resolve()));
-          } else if (action === 'reveal') { if (d.path) shell.showItemInFolder(d.path); else await shell.openPath(d.directory); }
+            await new Promise((resolve,reject)=>require('node:child_process').execFile(path.join(process.env.SystemRoot||'C:\\Windows','System32','OpenWith.exe'),[d.path],{windowsHide:true},error=>error?reject(new Error('No application was chosen to open this file.')):resolve()));
+          } else if (action === 'reveal') {
+            if (d.path && nodeFs.existsSync(d.path)) shell.showItemInFolder(d.path);
+            else if (d.directory && nodeFs.existsSync(d.directory)) { const error = await shell.openPath(d.directory); if (error) throw new Error(error); }
+            else throw new Error('The downloaded file and its folder were not found on disk.');
+          }
           else return engine.action(id, action);
 
         },
@@ -268,11 +318,11 @@ if (process.argv.includes('--native-host')) {
         fetchResolutions: async videoUrl => {
           const url = validateVideoUrl(videoUrl);
           const data = await runYtDlpJson(ytDlpExecutable(app), ['--dump-single-json', '--no-playlist', url], { timeoutMs: 30000 });
-          const formats = [{ id: 'bestaudio/best', label: 'Audio Only (MP3/M4A)', isAudio: true }];
+          const formats = [{ id: 'audio', label: 'Audio Only (MP3)', isAudio: true }];
           const seen = new Set();
-          for (const f of data.formats || []) {
-            const h = f.height || 0;
-            if (h >= 144 && !seen.has(h)) { seen.add(h); formats.push({ id: `bestvideo[height<=${h}]+bestaudio/best`, label: `${h}p HD Video`, isAudio: false }); }
+          const heights = [...new Set((data.formats || []).map(f => f.height || 0).filter(h => h >= 144))].sort((a, b) => b - a);
+          for (const h of heights) {
+            if (!seen.has(h)) { seen.add(h); formats.push({ id: `height:${h}`, label: `${h}p Video`, isAudio: false }); }
           }
           return { ok: true, title: data.title, formats };
         },
@@ -290,12 +340,17 @@ if (process.argv.includes('--native-host')) {
         },
         // H8: prevent-sleep, wired from the Options dialog via preload.
         powerManagement: data => {
-          const preventSleep = typeof data === 'object' && data ? data.preventSleep : undefined;
-          if (preventSleep && activeSleepBlockerId === null) { activeSleepBlockerId = powerSaveBlocker.start('prevent-app-suspension'); return { active: true }; }
-          if (!preventSleep && activeSleepBlockerId !== null) { powerSaveBlocker.stop(activeSleepBlockerId); activeSleepBlockerId = null; return { active: false }; }
+          preventSleepWanted = Boolean(typeof data === 'object' && data ? data.preventSleep : undefined);
+          updateSleepBlocker();
           return { active: activeSleepBlockerId !== null };
         },
-        settings: data => engine.updateSettings(data),
+        settings: async data => {
+          const result = await engine.updateSettings(data);
+          if (data && typeof data.startWithWindows === 'boolean' && app.isPackaged) {
+            try { app.setLoginItemSettings({ openAtLogin: data.startWithWindows }); } catch { /* unsupported platform */ }
+          }
+          return result;
+        },
         chooseDirectory: async (_data, senderWindow) => {
           const result = await dialog.showOpenDialog(senderWindow || window, { properties: ['openDirectory', 'createDirectory'] });
           return result.canceled ? null : result.filePaths[0];
@@ -322,7 +377,7 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
       ipcMain.handle('downloader:closeProgress',event=>{for(const progress of progressWindows.values())if(event.senderFrame===progress.webContents.mainFrame){progress.close();break;}});
       ipcMain.handle('downloader:resizeProgress',(event,{expanded}={})=>{for(const progress of progressWindows.values())if(event.senderFrame===progress.webContents.mainFrame){const remembered=progressWindowSizes.get(progress)||{expanded:{width:580,height:500}},[width,height]=progress.getSize();if(expanded){progress.setMinimumSize(540,440);progress.setSize(Math.max(540,remembered.expanded.width),Math.max(440,remembered.expanded.height),true);}else{if(height>360)remembered.expanded={width,height};progressWindowSizes.set(progress,remembered);progress.setMinimumSize(540,325);progress.setSize(Math.max(540,width),340,true);}return;}});
       window = new BrowserWindow({ show: !process.argv.includes('--browser-download'), width: 805, height: 465, minWidth: 760, minHeight: 450,
-        title: 'ST Download Manager', icon: appIconPath, backgroundColor: '#f0f0f0', autoHideMenuBar: false,
+        title: 'ST Download Manager', icon: appIconPath, backgroundColor: '#0f172a', autoHideMenuBar: false,
         webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       window.webContents.on('will-navigate', event => event.preventDefault());
@@ -375,8 +430,16 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
       updateController.start?.();
 
       engine.on('change', () => {
+        updateSleepBlocker();
         broadcastSnapshot();
       });
+      if (engine.settings.startWithWindows && app.isPackaged) {
+        try { app.setLoginItemSettings({ openAtLogin: true }); } catch { /* unsupported platform */ }
+      }
+      if (process.argv.includes('--browser-setup')) {
+        window.show();
+        window.webContents.send('downloader:command', 'integration');
+      }
 
       engine.on('complete', d => {
         const progress=progressWindows.get(d.id);

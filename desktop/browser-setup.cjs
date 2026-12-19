@@ -13,7 +13,10 @@ const DEFINITIONS = {
     ['LOCALAPPDATA', 'BraveSoftware/Brave-Browser/Application/brave.exe'], ['ProgramFiles', 'BraveSoftware/Brave-Browser/Application/brave.exe'], ['ProgramFiles(x86)', 'BraveSoftware/Brave-Browser/Application/brave.exe']
   ] },
   Opera: { url: 'opera://extensions/', candidates: [
-    ['LOCALAPPDATA', 'Programs/Opera/launcher.exe'], ['LOCALAPPDATA', 'Programs/Opera GX/launcher.exe'], ['ProgramFiles', 'Opera/launcher.exe'], ['ProgramFiles(x86)', 'Opera/launcher.exe']
+    ['LOCALAPPDATA', 'Programs/Opera/launcher.exe'], ['ProgramFiles', 'Opera/launcher.exe'], ['ProgramFiles(x86)', 'Opera/launcher.exe']
+  ] },
+  'Opera GX': { url: 'opera://extensions/', candidates: [
+    ['LOCALAPPDATA', 'Programs/Opera GX/launcher.exe'], ['ProgramFiles', 'Opera GX/launcher.exe'], ['ProgramFiles(x86)', 'Opera GX/launcher.exe']
   ] },
   Firefox: { url: 'about:debugging#/runtime/this-firefox', firefox: true, candidates: [
     ['ProgramFiles', 'Mozilla Firefox/firefox.exe'], ['ProgramFiles(x86)', 'Mozilla Firefox/firefox.exe'], ['LOCALAPPDATA', 'Mozilla Firefox/firefox.exe']
@@ -22,7 +25,7 @@ const DEFINITIONS = {
 
 function definitionFor(browser) {
   const definition = DEFINITIONS[browser];
-  if (!definition) throw new Error('Choose Chrome, Edge, Brave, Opera, or Firefox.');
+  if (!definition) throw new Error('Choose Chrome, Edge, Brave, Opera, Opera GX, or Firefox.');
   return definition;
 }
 
@@ -32,7 +35,7 @@ async function findBrowserExecutable(browser, environment = process.env) {
     const root = environment[rootName];
     if (!root) continue;
     const executable = path.join(root, relative);
-    try { await fs.access(executable); return executable; } catch { /* Try the next supported location. */ }
+    try { const stat = await fs.stat(executable); if (stat.isFile()) return executable; } catch { /* Try the next supported location. */ }
   }
   return null;
 }

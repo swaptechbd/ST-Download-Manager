@@ -22,9 +22,11 @@ Source and license: https://github.com/LuanRT/GoogleVideo
 
 # YouTube extraction
 
-The Windows build includes yt-dlp 2026.08.19 from its official GitHub release,
-SHA-256 `66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a`.
-Source: https://github.com/yt-dlp/yt-dlp/tree/2026.08.19 . The core is public domain;
+The Windows build includes the yt-dlp Windows executable committed at
+`tools/yt-dlp.exe`, SHA-256
+`f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d`
+(verified in CI against this document). Upstream: https://github.com/yt-dlp/yt-dlp .
+The core is public domain;
 the Windows executable includes additional components under their own licenses.
 Full upstream notices are included in `vendor/LICENSE.txt` and
 `vendor/THIRD_PARTY_LICENSES.txt`, copied to the packaged `resources/tools` folder.

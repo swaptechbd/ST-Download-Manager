@@ -1,106 +1,5 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
-const { createUpdateController } = require('../desktop/updater.cjs');
-
-function harness({ packaged = true, active = 0, responses = [] } = {}) {
-  const updater = new EventEmitter();
-  updater.checkForUpdates = async () => { updater.checked = (updater.checked || 0) + 1; };
-  updater.downloadUpdate = async () => { updater.downloaded = (updater.downloaded || 0) + 1; };
-  const boxes = [], notifications = [];
-  const dialog = { showMessageBox: async (...args) => { boxes.push(args.at(-1)); return { response: responses.shift() ?? 1 }; } };
-  let installed = 0;
-  const controller = createUpdateController({ autoUpdater: updater, app: { isPackaged: packaged, getVersion: () => '0.1.1' }, dialog, getWindow: () => ({ isDestroyed: () => false, isVisible: () => true }), activeDownloadCount: () => active, notify: (title, body, click) => notifications.push({ title, body, click }), installUpdate: async () => { installed += 1; } });
-  return { updater, boxes, notifications, controller, installed: () => installed };
-}
-const settle = () => new Promise(resolve => setImmediate(resolve));
-
-test('manual check reports when the installed version is current', async () => {
-  const h = harness();
-  await h.controller.check({ manual: true });
-  h.updater.emit('update-not-available', { version: '0.1.1' });
-  await settle();
-  assert.equal(h.updater.checked, 1);
-  assert.equal(h.boxes.at(-1).title, 'No updates available');
-});
-test('automatic current-version checks stay silent', async () => {
-  const h = harness();
-  await h.controller.check();
-  h.updater.emit('update-not-available', { version: '0.1.1' });
-  await settle();
-  assert.equal(h.updater.checked, 1);
-  assert.equal(h.boxes.length, 0);
-});
-test('automatic missing-release checks stay silent', async () => {
-  const h = harness();
-  await h.controller.check();
-  h.updater.emit('error', new Error('Unable to find latest version on GitHub (https://github.com/Ahmadkhattak1/awesome-downloader/releases/latest): HTTPError: 406'));
-  await settle();
-  assert.equal(h.boxes.length, 0);
-});
-test('the updater schedules silent background checks every six hours', () => {
-  const originalInterval = global.setInterval;
-  const scheduled = [];
-  global.setInterval = (callback, delay) => {
-    scheduled.push({ callback, delay });
-    return { unref() {} };
-  };
-  try {
-    const h = harness();
-    h.controller.start();
-    assert.equal(h.updater.checked, undefined);
-    assert.equal(scheduled.length, 1);
-    assert.equal(scheduled[0].delay, 6 * 60 * 60 * 1000);
-  } finally { global.setInterval = originalInterval; }
-});
-test('a background update uses a notification instead of a dialog', async () => {
-  const h = harness();
-  await h.controller.check();
-  h.updater.emit('update-available', { version: '0.1.2' });
-  await settle();
-  assert.equal(h.boxes.length, 0);
-  assert.equal(h.notifications.length, 1);
-});
-test('missing GitHub production release is treated as up to date without raw response data', async () => {
-  const h = harness();
-  await h.controller.check({ manual: true });
-  h.updater.emit('error', new Error('Unable to find latest version on GitHub (https://github.com/Ahmadkhattak1/awesome-downloader/releases/latest), please ensure a production release exists: HTTPError: 406\nHeaders: secret-noisy-response'));
-  await settle();
-  assert.equal(h.boxes.at(-1).title, 'No updates available');
-  assert.doesNotMatch(h.boxes.at(-1).detail, /Headers|secret/i);
-});
-test('real update errors show a short safe explanation', async () => {
-  const h = harness();
-  await h.controller.check({ manual: true });
-  h.updater.emit('error', new Error('ETIMEDOUT with a very long internal response'));
-  await settle();
-  assert.equal(h.boxes.at(-1).title, 'Could not check for updates');
-  assert.match(h.boxes.at(-1).detail, /internet connection/i);
-  assert.doesNotMatch(h.boxes.at(-1).detail, /internal response/i);
-});
-test('available update downloads only after explicit approval', async () => {
-  const h = harness({ responses: [0] });
-  await h.controller.check({ manual: true });
-  h.updater.emit('update-available', { version: '0.1.2' });
-  await settle();
-  assert.equal(h.boxes.at(-1).title, 'Update available');
-  assert.equal(h.updater.downloaded, 1);
-});
-test('ready update defaults to Later while downloads are active', async () => {
-  const h = harness({ active: 2, responses: [1] });
-  h.updater.emit('update-downloaded', { version: '0.1.2' });
-  await settle();
-  assert.equal(h.boxes.at(-1).defaultId, 1);
-  assert.match(h.boxes.at(-1).detail, /2 downloads are active/);
-  assert.equal(h.installed(), 0);
-});
-test('development build never contacts GitHub', async () => {
-  const h = harness({ packaged: false });
-  await h.controller.check({ manual: true });
-  assert.equal(h.updater.checked, undefined);
-  assert.equal(h.boxes.at(-1).title, 'Updates are unavailable in development');
-});
-
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -175,7 +74,7 @@ test('update check errors are honest and never mention a rate limit', async () =
   assert.match(friendlyUpdateError(new Error('fetch failed')), /internet connection/i);
 });
 
-test('downloadVerifiedInstaller verifies dotted asset against spaced sums entry and rejects portable/mismatch', async t => {
+test('downloadVerifiedInstaller verifies dotted asset against spaced sums entry and rejects mismatch', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-updater-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const installer = Buffer.from('fake installer bytes');
@@ -188,9 +87,14 @@ test('downloadVerifiedInstaller verifies dotted asset against spaced sums entry 
   const verified = await downloadVerifiedInstaller({ exeAsset: setupAsset, sumsAsset, tempDirectory: dir, fetchImpl });
   assert.equal(verified.sha256, hash);
   assert.equal(fs.readFileSync(verified.tempPath).equals(installer), true);
-  await assert.rejects(
-    downloadVerifiedInstaller({ exeAsset: { name: 'ST.Download.Manager-Windows-0.1.10.exe', browser_download_url: 'https://example.com/portable' }, sumsAsset, tempDirectory: dir, fetchImpl }),
-    /no Setup installer/);
+  // Portable asset is a legitimate update target for portable runs, but
+  // only when its own sums entry verifies.
+  const portableFetch = async url => url.endsWith('/sums')
+    ? fakeResponse(`${hash}  ST.Download.Manager-Windows-0.1.12.exe\n`, 'text/plain')
+    : fakeResponse(installer, 'application/octet-stream');
+  const portable = await downloadVerifiedInstaller({ exeAsset: { name: 'ST.Download.Manager-Windows-0.1.12.exe', browser_download_url: 'https://example.com/portable' }, sumsAsset, tempDirectory: dir, fetchImpl: portableFetch });
+  assert.equal(portable.sha256, hash);
+  assert.ok(portable.tempPath.includes('st-update-'), 'installer lands in a private temp directory');
   const badFetch = async url => url.endsWith('/sums')
     ? fakeResponse(`${'b'.repeat(64)}  ST.Download.Manager-Setup.exe\n`, 'text/plain')
     : fakeResponse(installer, 'application/octet-stream');
@@ -266,7 +170,72 @@ test('safe controller: in-app update downloads, verifies, installs without the b
   assert.equal(result.installed, true);
   assert.equal(quit, true);
   assert.ok(spawned.file.endsWith('ST.Download.Manager-Setup.exe'));
+  assert.deepEqual(spawned.args, ['--updated'], 'NSIS update mode flag is passed');
   assert.equal(fs.readFileSync(spawned.file).equals(installer), true);
   assert.ok(progress.length >= 1 && progress.at(-1)[0] === installer.length, 'download progress is reported in-app');
   assert.ok(!requested.some(url => url.includes('api.github.com')), 'no GitHub API request in the whole update flow');
+});
+
+test('safe controller: launch check scheduled, install single-flight, spawn error does not quit', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-updater2-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installer = Buffer.from('fake setup bytes');
+  const hash = crypto.createHash('sha256').update(installer).digest('hex');
+  let fetches = 0;
+  const fetchImpl = async url => {
+    fetches++;
+    if (url.endsWith('/releases/latest')) return { ok: false, status: 302, headers: { get: n => n.toLowerCase() === 'location' ? 'https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.12' : null } };
+    if (url.endsWith('/SHA256SUMS.txt')) return fakeResponse(`${hash}  ST.Download.Manager-Setup.exe\n`, 'text/plain');
+    return fakeResponse(installer, 'application/octet-stream');
+  };
+  const { EventEmitter } = require('node:events');
+  let quit = false;
+  const controller = createSafeUpdateController({
+    app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => dir, quit: () => { quit = true; } },
+    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    getWindow: () => ({ isDestroyed: () => false }),
+    spawn: () => { const child = new EventEmitter(); child.unref = () => {}; process.nextTick(() => child.emit('error', new Error('blocked'))); return child; },
+    fetchImpl, env: {}
+  });
+  // start() schedules a launch check (20s) plus the 6-hour interval.
+  const timers = [];
+  const realTimeout = global.setTimeout, realInterval = global.setInterval;
+  global.setTimeout = (cb, ms) => { timers.push(['timeout', ms]); return { unref() {} }; };
+  global.setInterval = (cb, ms) => { timers.push(['interval', ms]); return { unref() {} }; };
+  try { controller.start(); } finally { global.setTimeout = realTimeout; global.setInterval = realInterval; }
+  assert.deepEqual(timers, [['timeout', 20000], ['interval', 6 * 60 * 60 * 1000]]);
+  await controller.check({ manual: true });
+  const before = fetches;
+  const [a, b] = await Promise.allSettled([controller.installUpdate({}), controller.installUpdate({})]);
+  assert.equal(a.status, 'rejected');
+  assert.equal(b.status, 'rejected');
+  assert.match(String(a.reason.message), /could not start/);
+  assert.equal(quit, false, 'app must not quit when the installer fails to start');
+  assert.ok(fetches - before <= 3, 'concurrent installs share one download');
+});
+
+test('safe controller: portable run updates with the portable exe, no NSIS args', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-portable-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installer = Buffer.from('portable bytes');
+  const hash = crypto.createHash('sha256').update(installer).digest('hex');
+  const fetchImpl = async url => {
+    if (url.endsWith('/releases/latest')) return { ok: false, status: 302, headers: { get: n => n.toLowerCase() === 'location' ? 'https://github.com/swaptechbd/ST-Download-Manager/releases/tag/v0.1.12' : null } };
+    if (url.endsWith('/SHA256SUMS.txt')) return fakeResponse(`${hash}  ST.Download.Manager-Windows-0.1.12.exe\n`, 'text/plain');
+    if (url.endsWith('/ST.Download.Manager-Windows-0.1.12.exe')) return fakeResponse(installer, 'application/octet-stream');
+    throw new Error(`unexpected ${url}`);
+  };
+  let spawned = null;
+  const controller = createSafeUpdateController({
+    app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => dir, quit() {} },
+    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    getWindow: () => ({ isDestroyed: () => false }),
+    spawn: (file, args) => { spawned = { file, args }; return { unref() {} }; },
+    fetchImpl, env: { PORTABLE_EXECUTABLE_DIR: 'C:\\Portable' }
+  });
+  const check = await controller.check({ manual: true });
+  assert.equal(check.portable, true);
+  await controller.installUpdate({});
+  assert.ok(spawned.file.endsWith('ST.Download.Manager-Windows-0.1.12.exe'));
+  assert.deepEqual(spawned.args, []);
 });

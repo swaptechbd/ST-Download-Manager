@@ -26,11 +26,16 @@ export function validUrl(value) {
 // with { allowPrivateHosts: true }; production callers never pass it.
 function ipv4Parts(ip) { return ip.split('.').map(Number); }
 function isPrivateIpv4(ip) {
-  const [a, b] = ipv4Parts(ip);
+  const [a, b, c] = ipv4Parts(ip);
   if (a === 10 || a === 127 || (a === 169 && b === 254) || a === 0) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, TEST-NET-1
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18/15
+  if (a >= 224) return true; // multicast, reserved, 255.255.255.255
   return false;
 }
 export function isPrivateAddress(ip) {
@@ -44,18 +49,31 @@ export function isPrivateAddress(ip) {
     if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // fc00::/7 unique-local
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
     if (mapped) return isPrivateIpv4(mapped[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16), lo = parseInt(mappedHex[2], 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    if (lower.startsWith('2002:')) { // 6to4 embeds an IPv4 address
+      const parts = lower.split(':');
+      const hi = parseInt(parts[1] || '0', 16);
+      if (isPrivateIpv4(`${hi >> 8}.${hi & 255}.0.0`)) return true;
+    }
+    if (lower.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix
+    if (lower.startsWith('2001:db8:') || lower.startsWith('2001:0:')) return true; // documentation / Teredo
+    if (lower.startsWith('ff')) return true; // multicast
     return false;
   }
   return false;
 }
 
-export async function assertPublicUrl(value, { allowPrivateHosts = false, signal } = {}) {
+export async function resolvePublicUrl(value, { allowPrivateHosts = false, signal } = {}) {
   const url = new URL(validUrl(value));
-  if (allowPrivateHosts) return url.href;
-  const hostname = url.hostname;
+  if (allowPrivateHosts) return { href: url.href, addresses: null };
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
   let addresses;
   if (net.isIP(hostname)) {
-    addresses = [{ address: hostname }];
+    addresses = [{ address: hostname, family: net.isIP(hostname) }];
   } else {
     try {
       addresses = await dnsLookup(hostname, { all: true, verbatim: true, signal });
@@ -71,7 +89,10 @@ export async function assertPublicUrl(value, { allowPrivateHosts = false, signal
       throw new Error(`Refusing to connect to a private or loopback address (${hostname}).`);
     }
   }
-  return url.href;
+  return { href: url.href, addresses };
+}
+export async function assertPublicUrl(value, options = {}) {
+  return (await resolvePublicUrl(value, options)).href;
 }
 
 // --- M5: inactivity watchdog ---------------------------------------------
@@ -80,6 +101,10 @@ export async function assertPublicUrl(value, { allowPrivateHosts = false, signal
 // not hold a download slot forever.
 export async function* watchedChunks(stream, { signal, timeoutMs = INACTIVITY_TIMEOUT_MS } = {}) {
   const iterator = stream[Symbol.asyncIterator]();
+  // Minimum-rate guard: a server dribbling a few bytes just under the
+  // inactivity timeout must not hold a slot forever. Below ~1 KiB/s over
+  // a rolling 5-minute window the transfer is treated as stalled.
+  let windowStart = Date.now(), windowBytes = 0;
   try {
     for (;;) {
       signal?.throwIfAborted();
@@ -99,6 +124,12 @@ export async function* watchedChunks(stream, { signal, timeoutMs = INACTIVITY_TI
         clearTimeout(timer);
       }
       if (result.done) return;
+      windowBytes += result.value.length || 0;
+      const now = Date.now();
+      if (now - windowStart >= 300000) {
+        if (windowBytes < 300 * 1024) throw Object.assign(new Error('Transfer stalled: the server is sending data too slowly to finish.'), { retryable: false });
+        windowStart = now; windowBytes = 0;
+      }
       yield result.value;
     }
   } finally {
@@ -118,10 +149,20 @@ export function cleanHeaders(input = {}) {
 }
 
 export async function request(url, { method = 'GET', headers = {}, signal, redirects = 0, allowPrivateHosts = false } = {}) {
-  url = await assertPublicUrl(url, { allowPrivateHosts, signal });
+  const resolved = await resolvePublicUrl(url, { allowPrivateHosts, signal });
+  url = resolved.href;
   if (redirects > 10) throw new Error('Too many redirects.');
+  // DNS pinning: connect to exactly the addresses that passed the SSRF
+  // check (custom lookup), so a rebinding second resolution cannot swap
+  // in a private address. Host header and TLS SNI still use the hostname.
+  const lookup = resolved.addresses ? (hostname, options, callback) => {
+    if (typeof options === 'function') { callback = options; options = {}; }
+    const list = resolved.addresses.map(a => ({ address: a.address, family: a.family || net.isIP(a.address) }));
+    if (options?.all) callback(null, list);
+    else callback(null, list[0].address, list[0].family);
+  } : undefined;
   const response = await new Promise((resolve, reject) => {
-    const req = (url.startsWith('https:') ? https : http).request(url, { method, headers, signal }, resolve);
+    const req = (url.startsWith('https:') ? https : http).request(url, { method, headers, signal, lookup, servername: new URL(url).hostname }, resolve);
     req.on('error', reject);
     req.setTimeout(30000, () => req.destroy(new Error('Connection timed out.')));
     req.end();

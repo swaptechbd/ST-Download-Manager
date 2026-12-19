@@ -76,14 +76,22 @@ function sanitizeSabr(value,downloadUrl) {
   }
   return {videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig,clientInfo,formats,videoItag,audioItag,requestBody};
 }
+function sanitizeExtensionVersion(message) {
+  if (message?.extensionVersion === undefined) return undefined;
+  if (typeof message.extensionVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(message.extensionVersion)) {
+    throw new Error('Invalid extension version.');
+  }
+  return message.extensionVersion;
+}
 function sanitizeRequest(message) {
-  if (message?.action === 'ping') return { action: 'ping' };
+  const extensionVersion = sanitizeExtensionVersion(message);
+  if (message?.action === 'ping') return extensionVersion ? { action: 'ping', extensionVersion } : { action: 'ping' };
   if (!message || !['download','formats'].includes(message.action)) throw new Error('Unsupported native action.');
   const result = {url:validateUrl(message.url)};
   if(message.action==='formats') {
     const u=new URL(result.url);
     if(u.protocol!=='https:'||!['www.youtube.com','youtube.com','m.youtube.com'].includes(u.hostname)||u.pathname!=='/watch'||!/^[\w-]{11}$/.test(u.searchParams.get('v')||''))throw new Error('A YouTube watch URL is required.');
-    return {action:'formats',url:'https://www.youtube.com/watch?v='+u.searchParams.get('v')};
+    const formats={action:'formats',url:'https://www.youtube.com/watch?v='+u.searchParams.get('v')};if(extensionVersion)formats.extensionVersion=extensionVersion;return formats;
   }
   if(message.youtubeFormat!==undefined){if(typeof message.youtubeFormat!=='string'||message.youtubeFormat.length>80||!/^(?:audio:)?[\w-]+(?:\+[\w-]+)?$/.test(message.youtubeFormat))throw new Error('Invalid YouTube format.');result.youtubeFormat=message.youtubeFormat;}
   if(message.sabr!==undefined)result.sabr=sanitizeSabr(message.sabr,result.url);
@@ -92,7 +100,8 @@ function sanitizeRequest(message) {
   if(message.outputFormat!==undefined){if(!['mp4','mp3'].includes(message.outputFormat))throw new Error('Invalid output format.');result.outputFormat=message.outputFormat;}
   if (/\.mpd(?:[?#]|$)/i.test(result.url)) throw new Error('DASH manifests are not supported.');
   if (message.filename) {
-    if (typeof message.filename !== 'string' || message.filename.length > 255 || /[\x00-\x1f<>:"/\\|?*]/.test(message.filename) || ['.', '..'].includes(message.filename)) throw new Error('Invalid filename.');
+    if (typeof message.filename !== 'string' || message.filename.length > 255 || /[\x00-\x1f<>:"/\\|?*]/.test(message.filename) || ['.', '..'].includes(message.filename)
+      || /[. ]$/.test(message.filename) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(message.filename)) throw new Error('Invalid filename.');
     result.filename = message.filename;
   }
   if (message.referer) result.referer = validateUrl(message.referer);
@@ -103,6 +112,7 @@ function sanitizeRequest(message) {
       if(typeof value==='string'&&value.length<=16384&&!/[\r\n\0]/.test(value)) result.headers[name]=value;
     }
   }
+  if (extensionVersion) result.extensionVersion = extensionVersion;
   // Unknown headers and filesystem paths are never forwarded.
   return result;
 }
@@ -130,7 +140,12 @@ function readBridge(configPath, launchPath) {
       const config = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 || typeof config.token !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(config.token)) throw new Error('Desktop bridge configuration is invalid.');
       return config;
-    } catch (error) { lastError = error; if (error.code !== 'ENOENT') throw error; }
+    } catch (error) {
+      // A present-but-invalid candidate (stale/corrupt bridge.json) must not
+      // block a valid later candidate or the desktop auto-launch below.
+      lastError = error;
+      if (!lastError.code) lastError.code = 'EBRIDGEINVALID';
+    }
   }
   throw lastError;
 }
@@ -170,21 +185,39 @@ function readDesktopVersion(launchPath = path.join(__dirname, 'desktop-launch.js
 function runNativeHost({input=process.stdin,output=process.stdout,configPath,launchPath}={}) {
   const decoder = new MessageDecoder();
   let chain=Promise.resolve(), pendingCount=0;
+  const writeResult = (result) => {
+    // A >1 MB reply (e.g. a huge formats list) must degrade to a truncated
+    // list or a clear error, never throw inside the queue.
+    let value = result;
+    while (true) {
+      try { output.write(encodeMessage(value)); return; }
+      catch {
+        if (Array.isArray(value?.items) && value.items.length) { value = { ...value, items: value.items.slice(0, Math.floor(value.items.length / 2)) }; continue; }
+        output.write(encodeMessage({ ok: false, error: 'Desktop response was too large.' }));
+        return;
+      }
+    }
+  };
   decoder.on('data', message => {
-    if (pendingCount >= 32) { output.write(encodeMessage({ok:false,error:'Native bridge queue is full. Try again.'})); return; }
+    if (message?.action === 'ping') {
+      try { sanitizeRequest(message); writeResult({ ok: true, desktopVersion: readDesktopVersion(launchPath) }); }
+      catch (error) { writeResult({ ok: false, error: error.message }); }
+      return;
+    }
+    if (pendingCount >= 32) { writeResult({ok:false,error:'Native bridge queue is full. Try again.'}); return; }
     pendingCount++;
     chain=chain.then(async()=> {
       try {
         const payload = sanitizeRequest(message);
-        // Ping answers from disk only — it must not launch the desktop app.
-        if (payload.action === 'ping') {
-          output.write(encodeMessage({ ok: true, desktopVersion: readDesktopVersion(launchPath) }));
-          return;
+        const desktopVersion = readDesktopVersion(launchPath);
+        if (payload.extensionVersion && desktopVersion
+          && payload.extensionVersion.split('.')[0] !== desktopVersion.split('.')[0]) {
+          throw new Error(`Extension v${payload.extensionVersion} is not compatible with ST Download Manager v${desktopVersion}. Update both, then reload the extension.`);
         }
         let result;
         try { result = await submitDownload(payload,readBridge(configPath,launchPath)); }
         catch (error) {
-          if (!['ENOENT','ECONNREFUSED'].includes(error.code)) throw error;
+          if (!['ENOENT','ECONNREFUSED','EBRIDGEINVALID'].includes(error.code)) throw error;
           const launch = JSON.parse(fs.readFileSync(path.join(__dirname,'desktop-launch.json'),'utf8'));
           if (!path.isAbsolute(launch.executable) || !Array.isArray(launch.args)) throw new Error('Desktop launch configuration is invalid.');
           const env = {...process.env}; delete env.ELECTRON_RUN_AS_NODE;
@@ -194,17 +227,25 @@ function runNativeHost({input=process.stdin,output=process.stdout,configPath,lau
           for (let i=0;i<40;i++) {
             await new Promise(resolve=>setTimeout(resolve,250));
             try { result=await submitDownload(payload,readBridge(configPath,launchPath)); break; }
-            catch (retry) { if (!['ENOENT','ECONNREFUSED'].includes(retry.code)) throw retry; }
+            catch (retry) { if (!['ENOENT','ECONNREFUSED','EBRIDGEINVALID'].includes(retry.code)) throw retry; }
           }
           if (!result) throw new Error('The download manager could not start. Open it once and try again.');
         }
-        output.write(encodeMessage({ ...result, desktopVersion: readDesktopVersion(launchPath) }));
+        writeResult({ ...result, desktopVersion });
       }
-      catch(error) { output.write(encodeMessage({ok:false,error:error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'Start ST Download Manager before sending downloads.' : error.message})); }
+      catch(error) { writeResult({ok:false,error:['ENOENT','ECONNREFUSED','EBRIDGEINVALID'].includes(error.code) ? 'Start ST Download Manager before sending downloads.' : error.message}); }
       finally { pendingCount--; }
     });
   });
-  decoder.on('error',error=> { output.write(encodeMessage({ok:false,error:error.message})); input.unpipe(decoder); input.pause(); });
+  decoder.on('error',error=> {
+    // A framing error desynchronises the stream; report it and exit instead
+    // of hanging with stdin paused forever.
+    input.unpipe(decoder);
+    output.write(encodeMessage({ok:false,error:error.message}), () => {
+      if (input === process.stdin) process.exit(0);
+      else if (typeof input.destroy === 'function') input.destroy();
+    });
+  });
   input.pipe(decoder);
   return decoder;
 }

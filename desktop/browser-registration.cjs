@@ -44,7 +44,7 @@ function requireWindows(feature) {
 async function pruneBackups(folder, prefix) {
   let entries;
   try { entries = await fs.readdir(folder); } catch { return; }
-  const matches = entries.filter(name => name.startsWith(prefix) && (name.endsWith('.bak') || name.endsWith('.registry-backup.txt'))).sort();
+  const matches = entries.filter(name => name.startsWith(prefix) && (name.endsWith('.bak') || name.endsWith('.registry-backup.txt') || name.endsWith('.registry-backup.json'))).sort();
   for (const stale of matches.slice(0, Math.max(0, matches.length - MAX_BACKUPS_KEPT))) {
     await fs.rm(path.join(folder, stale), { force: true }).catch(() => {});
   }
@@ -56,6 +56,7 @@ const BROWSERS = {
   Brave: { registry: 'BraveSoftware\\Brave-Browser', data: 'BraveSoftware/Brave-Browser/User Data', dataRoot: 'local' },
   // Opera documents that its Windows native host is registered under Chrome.
   Opera: { registry: 'Google\\Chrome', data: 'Opera Software/Opera Stable', dataRoot: 'roaming', rootProfile: true },
+  'Opera GX': { registry: 'Google\\Chrome', data: 'Opera Software/Opera GX Stable', dataRoot: 'roaming', rootProfile: true },
   Firefox: { registry: 'Mozilla', data: 'Mozilla/Firefox/Profiles', dataRoot: 'roaming', firefox: true }
 };
 
@@ -81,7 +82,7 @@ function isStExtensionManifest(manifest) {
 
 function browserSpec(browser) {
   const spec = BROWSERS[browser];
-  if (!spec) throw new Error('Choose Chrome, Edge, Brave, Opera, or Firefox.');
+  if (!spec) throw new Error('Choose Chrome, Edge, Brave, Opera, Opera GX, or Firefox.');
   return spec;
 }
 
@@ -94,7 +95,7 @@ async function registerBrowser({ browser, extensionId }, { dataDirectory, integr
   const folder = path.join(dataDirectory, 'NativeMessaging');
   // Opera and Chrome intentionally share the Chrome registry location and
   // therefore one allow-list manifest instead of replacing each other.
-  const manifestName=browser==='Opera'?'Chrome':browser;
+  const manifestName=(browser==='Opera'||browser==='Opera GX')?'Chrome':browser;
   const manifestPath = path.join(folder, `${manifestName}.json`);
   const manifest = { name: host, description: 'ST Download Manager browser bridge', path: path.join(integrationRoot, 'integration', 'native-host.exe'), type: 'stdio' };
   if (spec.firefox) manifest.allowed_extensions = [extensionId];
@@ -126,14 +127,18 @@ async function registerBrowser({ browser, extensionId }, { dataDirectory, integr
     await fs.writeFile(path.join(folder, `${browser}.${stamp}.registry-backup.txt`), registry);
     await pruneBackups(folder, `${browser}.`);
   }
-  if (previous !== content) await fs.writeFile(manifestPath, content, 'utf8');
-  if (previousPath !== manifestPath) await exec('reg.exe', ['ADD', key, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], { windowsHide: true });
   let extensionPath = path.join(integrationRoot, 'extension');
   if (spec.firefox) {
+    // Copy first, registry last: a failed copy must not leave registration
+    // pointing at a missing/stale extension folder. Clean the destination
+    // so files removed in newer versions do not linger.
     extensionPath = path.join(folder, 'firefox-extension');
+    await fs.rm(extensionPath, { recursive: true, force: true });
     await fs.cp(path.join(integrationRoot, 'extension'), extensionPath, { recursive: true });
     await fs.copyFile(path.join(extensionPath, 'manifest.firefox.json'), path.join(extensionPath, 'manifest.json'));
   }
+  if (previous !== content) await fs.writeFile(manifestPath, content, 'utf8');
+  if (previousPath !== manifestPath) await exec('reg.exe', ['ADD', key, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], { windowsHide: true });
   return { ok: true, manifestPath, extensionPath };
 }
 // Read only extension registrations, never browser history, cookies, or page data.
@@ -163,7 +168,7 @@ const NON_PROFILE_DIRS = new Set([
   'DawnWebGPUCache', 'GPUCache', 'BrowserMetrics', 'Crashpad', 'Safe Browsing',
   'CertificateTransparency', 'RecoveryImproved', 'hyphen-data'
 ]);
-function manifestNameFor(browser) { return browser === 'Opera' ? 'Chrome' : browser; }
+function manifestNameFor(browser) { return (browser === 'Opera' || browser === 'Opera GX') ? 'Chrome' : browser; }
 
 async function syncAllowedOrigins({ manifestName, dataDirectory, integrationRoot, keepIds, removeIds }) {
   const folder = path.join(dataDirectory, 'NativeMessaging');
@@ -177,7 +182,7 @@ async function syncAllowedOrigins({ manifestName, dataDirectory, integrationRoot
     ? previous.allowed_origins.filter(value => /^chrome-extension:\/\/[a-p]{32}\/$/.test(value))
       .map(value => value.slice('chrome-extension://'.length, -1))
     : [];
-  const finalIds = [...new Set([...existing, ...keepIds])].filter(id => !removeIds.has(id)).sort();
+  const finalIds = [...new Set([...existing, ...keepIds])].filter(id => keepIds.has(id) || !removeIds.has(id)).sort();
   if (!previous && !finalIds.length) return { manifestPath, allowedIds: [] };
   const manifest = {
     ...(previous && typeof previous === 'object' ? previous : {}),
@@ -302,9 +307,11 @@ async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localA
   }
   // Register every connected ID first (registry + manifest), then sync each
   // manifest once to the union of the browsers sharing it.
+  const registrationErrors = [];
   for (const scan of scans) {
     for (const extensionId of scan.connected.keys()) {
-      await register({ browser: scan.browser, extensionId }, { dataDirectory, integrationRoot });
+      try { await register({ browser: scan.browser, extensionId }, { dataDirectory, integrationRoot }); }
+      catch (error) { registrationErrors.push({ browser: scan.browser, error: error?.message || String(error) }); }
     }
   }
   const groups = new Map();
@@ -317,8 +324,13 @@ async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localA
   }
   const allowedByManifest = new Map();
   for (const [name, group] of groups) {
-    const synced = await syncAllowedOrigins({ manifestName: name, dataDirectory, integrationRoot, keepIds: group.keepIds, removeIds: group.removeIds });
-    allowedByManifest.set(name, new Set(synced.allowedIds));
+    try {
+      const synced = await syncAllowedOrigins({ manifestName: name, dataDirectory, integrationRoot, keepIds: group.keepIds, removeIds: group.removeIds });
+      allowedByManifest.set(name, new Set(synced.allowedIds));
+    } catch (error) {
+      registrationErrors.push({ browser: name, error: error?.message || String(error) });
+      allowedByManifest.set(name, new Set());
+    }
   }
   const results = [];
   for (const scan of scans) {
@@ -351,7 +363,8 @@ async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localA
       } catch { /* A running browser can temporarily replace its add-on database. */ }
     }
     if (matchedProfiles.length) {
-      await register({ browser: 'Firefox', extensionId: FIREFOX_ADDON_ID }, { dataDirectory, integrationRoot });
+      try { await register({ browser: 'Firefox', extensionId: FIREFOX_ADDON_ID }, { dataDirectory, integrationRoot }); }
+      catch (error) { registrationErrors.push({ browser: 'Firefox', error: error?.message || String(error) }); }
       // Verify against the final manifest, creating/syncing it if the
       // register step did not leave one behind.
       const folder = path.join(dataDirectory, 'NativeMessaging');
@@ -380,14 +393,24 @@ async function connectInstalledBrowsers({ dataDirectory, integrationRoot, localA
       }
     }
   }
+  if (registrationErrors.length) results.errors = registrationErrors;
   return results;
 }
 async function prepareNativeHost(integrationRoot, executable) {
   requireWindows('Native host setup');
   const folder = path.join(integrationRoot, 'integration');
   const target = path.join(folder, 'native-host.exe');
-  try { await fs.access(target); }
-  catch {
+  let targetUsable = false;
+  try {
+    const handle = await fs.open(target, 'r');
+    try {
+      const header = Buffer.alloc(2);
+      const { bytesRead } = await handle.read(header, 0, 2, 0);
+      const stat = await handle.stat();
+      targetUsable = bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a && stat.size > 1024;
+    } finally { await handle.close(); }
+  } catch { targetUsable = false; }
+  if (!targetUsable) {
     // H11: fail-closed. A prebuilt signed native-host.exe is preferred; if
     // none exists, compile only a source file whose hash matches the shipped
     // one. A changed or missing source/compiler aborts instead of compiling
@@ -397,9 +420,13 @@ async function prepareNativeHost(integrationRoot, executable) {
     try { source = await fs.readFile(sourcePath); }
     catch { throw new Error('native-host.exe is missing and its source (NativeHostLauncher.cs) was not found. Install a prebuilt native-host.exe instead of compiling.'); }
     if (!verifyNativeHostSource(source)) throw new Error('NativeHostLauncher.cs does not match its expected hash, so it will not be compiled. Install a prebuilt native-host.exe.');
-    const compiler = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-    try { await fs.access(compiler); }
-    catch { throw new Error('native-host.exe is missing and csc.exe was not found. Install a prebuilt native-host.exe.'); }
+    const windir = process.env.WINDIR || 'C:\\Windows';
+    let compiler = null;
+    for (const framework of ['Framework64', 'Framework']) {
+      const candidate = path.join(windir, 'Microsoft.NET', framework, 'v4.0.30319', 'csc.exe');
+      try { await fs.access(candidate); compiler = candidate; break; } catch { /* try next */ }
+    }
+    if (!compiler) throw new Error('native-host.exe is missing or invalid and csc.exe was not found. Install a prebuilt native-host.exe.');
     await exec(compiler, ['/nologo', '/target:exe', `/out:${target}`, sourcePath], { windowsHide: true });
   }
   await fs.writeFile(path.join(folder, 'runtime-path.txt'), executable, 'utf8');

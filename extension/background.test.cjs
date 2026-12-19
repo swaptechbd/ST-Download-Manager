@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0.1.9',desktopVersion,nativeError}={}) {
+function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0.1.9',desktopVersion,nativeError,cancelError}={}) {
   const events={},specs={},nativeRequests=[],downloadCalls=[],badgeCalls=[],reloadCalls=[];
   const clock={now:Date.now()};
   const event=name=>({addListener(fn,filter,spec){events[name]=fn;specs[name]=spec;}});
@@ -13,10 +13,10 @@ function harness({initialData={},webRequest={},nativeFormats,extensionVersion='0
   Object.assign(browser.downloads,{
     async pause(id){downloadCalls.push(['pause',id]);downloads.get(id).state='paused';},
     async resume(id){downloadCalls.push(['resume',id]);downloads.get(id).state='in_progress';},
-    async cancel(id){downloadCalls.push(['cancel',id]);downloads.delete(id);}
+    async cancel(id){downloadCalls.push(['cancel',id]);if(cancelError)throw new Error(cancelError);downloads.delete(id);}
   });
   browser.tabs.sendMessage=async()=>({ok:true});
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,Date:{now:()=>clock.now},btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,setTimeout,setInterval:()=>0,Date:{now:()=>clock.now},btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
   return {events,specs,data,clock,nativeRequests,downloadCalls,badgeCalls,reloadCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
 }
 test('video selection forwards explicit one-click download intent and the extension version',async()=>{
@@ -283,7 +283,8 @@ test('popup YouTube list falls back to the desktop formats list when nothing was
   const h=harness({nativeFormats:{ok:true,items:[{url:'https://www.youtube.com/watch?v=wLdZWyLOJCI',youtubeFormat:'137+140',format:'MP4',quality:'1080p',audioState:'Video + audio',title:'Desktop formats',outputFormat:'mp4'}]}});
   const result=await h.request({action:'listForTab',tabId:9,tabUrl:'https://www.youtube.com/watch?v=wLdZWyLOJCI'},{id:'extension-id'});
   assert.equal(result.items.length,1);assert.equal(result.items[0].quality,'1080p');assert.equal(result.items[0].youtubeFormat,'137+140');
-  assert.equal(h.nativeRequests[0].action,'formats');assert.equal(h.nativeRequests[0].extensionVersion,'0.1.9');
+  assert.equal(h.nativeRequests[0].action,'ping'); // proactive desktop-version check on popup list
+  assert.equal(h.nativeRequests[1].action,'formats');assert.equal(h.nativeRequests[1].extensionVersion,'0.1.9');
 });
 
 test('an invalid separate audio URL warns instead of silently dropping audio',async()=>{
@@ -295,7 +296,7 @@ test('an invalid separate audio URL warns instead of silently dropping audio',as
 
 test('navigation clears the download badge',async()=>{
   const h=harness();
-  await h.events.context({menuItemId:'awesome-link',linkUrl:'https://example.com/video.mp4'},{id:3});
+  await h.events.context({menuItemId:'st-download-link',linkUrl:'https://example.com/video.mp4'},{id:3});
   assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'OK');
   h.events.updated(3,{status:'loading'});
   assert.equal(h.badgeCalls.at(-1).tabId,3);assert.equal(h.badgeCalls.at(-1).text,'');
@@ -326,6 +327,33 @@ test('same-version extension does not reload',async()=>{
 test('a download response from a newer desktop also triggers the one-time reload',async()=>{
   const h=harness({extensionVersion:'0.1.8',desktopVersion:'0.1.9'});
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},{id:'extension-id',tab:{id:3}});
+  // Reload is deferred so a browser-download cancel can finish first.
   await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(h.reloadCalls.length,0);
+  await new Promise(resolve=>setTimeout(resolve,1600));
   assert.equal(h.reloadCalls.length,1);
+});
+
+test('incognito and .crx downloads are never intercepted',async()=>{
+  const h=harness();
+  await h.events.download(h.createDownload({id:41,url:'https://example.com/secret.zip',incognito:true}));
+  await h.events.download(h.createDownload({id:42,url:'https://example.com/ext.crx'}));
+  assert.equal(h.nativeRequests.length,0);
+  assert.deepEqual(h.downloadCalls,[]);
+});
+
+test('same URL with different filenames hands off twice',async()=>{
+  const h=harness();
+  const a=h.createDownload({id:51,url:'https://example.com/report',filename:'C:\\Downloads\\report-2025.pdf',tabId:3});
+  const b=h.createDownload({id:52,url:'https://example.com/report',filename:'C:\\Downloads\\report-2026.pdf',tabId:3});
+  await Promise.all([h.events.download(a),h.events.download(b)]);
+  assert.equal(h.nativeRequests.filter(r=>r.action==='download').length,2);
+  assert.deepEqual(h.nativeRequests.map(r=>r.filename).sort(),['report-2025.pdf','report-2026.pdf']);
+});
+
+test('cancel failure after desktop acceptance resumes instead of stranding paused',async()=>{
+  const h=harness({cancelError:'cancel failed'});
+  await h.events.download(h.createDownload({id:61,url:'https://example.com/file.zip'}));
+  assert.deepEqual(h.downloadCalls,[['pause',61],['cancel',61],['cancel',61],['resume',61]]);
+  assert.equal(h.download(61).state,'in_progress');
 });

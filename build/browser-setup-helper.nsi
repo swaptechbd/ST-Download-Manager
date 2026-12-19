@@ -7,7 +7,11 @@ RequestExecutionLevel admin
 SilentInstall silent
 !define EXTENSION_ID "dnolinbkicmedadaigcedkmndcpahmml"
 !define UPDATE_URL "https://clients2.google.com/service/update2/crx"
-!define OWNERS "Software\AwesomeDownloader\BrowserSetupOwners"
+!define OWNERS "Software\STDownloadManager\BrowserSetupOwners"
+; Pre-rename installs recorded ownership under the legacy key below. It is
+; invisible/internal and read only so uninstall cleanup still works for
+; those installs; new installs write only the ST Download Manager key.
+!define LEGACY_OWNERS "Software\AwesomeDownloader\BrowserSetupOwners"
 Var owner
 
 !macro registerBrowser ROOT
@@ -19,18 +23,22 @@ Var owner
       SetErrorLevel 1
       Quit
     ${EndIf}
-    WriteRegDWORD HKLM "${ROOT}\${EXTENSION_ID}" "AwesomeDownloaderOwned" 1
+    WriteRegDWORD HKLM "${ROOT}\${EXTENSION_ID}" "STDownloadManagerOwned" 1
   ${EndIf}
 !macroend
 
 !macro unregisterBrowser ROOT
-  ReadRegDWORD $1 HKLM "${ROOT}\${EXTENSION_ID}" "AwesomeDownloaderOwned"
+  ReadRegDWORD $1 HKLM "${ROOT}\${EXTENSION_ID}" "STDownloadManagerOwned"
+  ReadRegDWORD $4 HKLM "${ROOT}\${EXTENSION_ID}" "AwesomeDownloaderOwned"
   ReadRegStr $2 HKLM "${ROOT}\${EXTENSION_ID}" "update_url"
-  ${If} $1 == 1
-  ${AndIf} $2 == "${UPDATE_URL}"
-    DeleteRegValue HKLM "${ROOT}\${EXTENSION_ID}" "update_url"
-    DeleteRegValue HKLM "${ROOT}\${EXTENSION_ID}" "AwesomeDownloaderOwned"
-    DeleteRegKey /ifempty HKLM "${ROOT}\${EXTENSION_ID}"
+  ${If} $2 == "${UPDATE_URL}"
+    ${If} $1 == 1
+    ${OrIf} $4 == 1
+      DeleteRegValue HKLM "${ROOT}\${EXTENSION_ID}" "update_url"
+      DeleteRegValue HKLM "${ROOT}\${EXTENSION_ID}" "STDownloadManagerOwned"
+      DeleteRegValue HKLM "${ROOT}\${EXTENSION_ID}" "AwesomeDownloaderOwned"
+      DeleteRegKey /ifempty HKLM "${ROOT}\${EXTENSION_ID}"
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -48,11 +56,15 @@ Section
   ${GetOptions} $0 "/remove" $3
   ${IfNot} ${Errors}
     DeleteRegValue HKLM "${OWNERS}" "$owner"
+    DeleteRegValue HKLM "${LEGACY_OWNERS}" "$owner"
     EnumRegValue $1 HKLM "${OWNERS}" 0
+    EnumRegValue $2 HKLM "${LEGACY_OWNERS}" 0
     ${If} $1 == ""
+    ${AndIf} $2 == ""
       !insertmacro unregisterBrowser "Software\Google\Chrome\Extensions"
       !insertmacro unregisterBrowser "Software\Microsoft\Edge\Extensions"
       DeleteRegKey /ifempty HKLM "${OWNERS}"
+      DeleteRegKey /ifempty HKLM "${LEGACY_OWNERS}"
     ${EndIf}
   ${Else}
     ClearErrors

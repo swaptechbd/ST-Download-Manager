@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.11';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.12';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
@@ -49,7 +49,11 @@ function storeHeaderEntry(map, tabId, url, entry) {
 }
 function promoteHeaders(tabId, url) {
   const entry = pendingHeaders.get(tabId)?.get(url);
-  if (entry) storeHeaderEntry(requestContext, tabId, url, entry);
+  if (!entry) return;
+  if (entry.stripAuthorizationOnPromote && !isMediaCandidate(tabId, url)) {
+    const { authorization, ...rest } = entry.headers;
+    storeHeaderEntry(requestContext, tabId, url, { ...entry, headers: rest });
+  } else storeHeaderEntry(requestContext, tabId, url, entry);
 }
 function pruneHeaderStores() {
   const t = now();
@@ -66,6 +70,7 @@ function pruneHeaderStores() {
   }
 }
 function clearHeaderStores(tabId) { requestContext.delete(tabId); pendingHeaders.delete(tabId); mediaSeen.delete(tabId); }
+if (typeof setInterval === 'function') setInterval(pruneHeaderStores, 60 * 1000);
 const youtubePlayers=new Map(), youtubeObserved=new Map(), youtubeSabrObserved=new Map(), youtubeSabrSeed=new Map();
 function rememberSabrCapture(tabId,seed){
   const entry={url:seed.url,requestBody:seed.requestBody,capturedAt:now()};
@@ -117,6 +122,11 @@ function rememberRequest(details) {
   const entry={headers,at:now()};
   storeHeaderEntry(pendingHeaders,details.tabId,details.url,entry);
   if(isMediaCandidate(details.tabId,details.url))storeHeaderEntry(requestContext,details.tabId,details.url,entry);
+  else if(headers.authorization){
+    // Non-media authorization is never retained beyond the 30 s pending
+    // window, and promotion to long-term storage strips it (see below).
+    entry.stripAuthorizationOnPromote=true;
+  }
 }
 // Chromium (which now also defines `browser`) withholds Cookie and Referer unless extraHeaders is requested; Firefox has no such option.
 api.webRequest.onBeforeSendHeaders?.addListener(rememberRequest,{urls:['http://*/*','https://*/*']},['requestHeaders',...(api.webRequest.OnBeforeSendHeadersOptions?.EXTRA_HEADERS?['extraHeaders']:[])]);
@@ -139,7 +149,7 @@ async function discoverHls(tabId,url) {
     const referer=headerEntry?.headers?.referer;
     let response;
     try {
-      response=await fetch(url,{signal:controller.signal,credentials:'include',headers:referer?{referer}:undefined});
+      response=await fetch(url,{signal:controller.signal,credentials:'include',referrer:referer||undefined});
     } catch {
       response=await fetch(url,{signal:controller.signal,credentials:'omit'});
     }
@@ -150,7 +160,7 @@ async function discoverHls(tabId,url) {
     const variants=globalThis.parseHlsMaster(new TextDecoder().decode(bytes),response.url||url);
     let title='';try{title=(await api.tabs.get(tabId)).title||'';}catch{}
     if(hlsSeen.get(tabId)===seen)await remember(tabId,variants.map(item=>({...item,title})));
-  } catch {} finally {clearTimeout(timer);hlsActive--;}
+  } catch { seen.delete(url); /* a failed manifest fetch may succeed later (e.g. after login) */ } finally {clearTimeout(timer);hlsActive--;}
 }
 // Self-update: the desktop app overwrites the extension folder it shipped
 // (BrowserIntegration/extension) on every start. If the desktop is newer
@@ -163,7 +173,7 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
   return 0;
 }
-async function maybeReloadForDesktop(desktopVersion) {
+async function maybeReloadForDesktop(desktopVersion, { deferMs = 0 } = {}) {
   try {
     if (!desktopVersion || compareVersions(desktopVersion, EXTENSION_VERSION) <= 0) {
       if (desktopVersion) await api.storage.local.remove('extensionReloadAttemptedFor').catch(() => {});
@@ -172,7 +182,10 @@ async function maybeReloadForDesktop(desktopVersion) {
     const { extensionReloadAttemptedFor } = await api.storage.local.get('extensionReloadAttemptedFor');
     if (extensionReloadAttemptedFor === desktopVersion) return false;
     await api.storage.local.set({ extensionReloadAttemptedFor: desktopVersion });
-    api.runtime.reload();
+    // After a download handoff the caller still has to cancel the browser
+    // download; reloading immediately could strand it paused. Defer briefly.
+    if (deferMs > 0 && typeof setTimeout === 'function') setTimeout(() => api.runtime.reload(), deferMs);
+    else api.runtime.reload();
     return true;
   } catch { return false; }
 }
@@ -185,7 +198,7 @@ function nativeSend(payload) {
   const message={...payload,extensionVersion:EXTENSION_VERSION};
   return new Promise((resolve, reject) => {
     // Chrome callbacks retain useful runtime.lastError diagnostics.
-    const accept = result => { if (payload.action !== 'ping') maybeReloadForDesktop(result?.desktopVersion); return result; };
+    const accept = result => { if (payload.action !== 'ping') maybeReloadForDesktop(result?.desktopVersion, { deferMs: 1500 }); return result; };
     if (!globalThis.browser) chrome.runtime.sendNativeMessage(HOST, message, result => {
       if (chrome.runtime.lastError) reject(new Error(friendlyError(chrome.runtime.lastError.message)));
       else if (!result?.ok) reject(new Error(friendlyError(result?.error) || 'The desktop app did not accept this download.'));
@@ -287,7 +300,11 @@ api.tabs.onUpdated.addListener((tabId, change) => { if (change.status === 'loadi
 async function ensureInterceptDefault() {
   try {
     const current=await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet']);
-    if(!current.interceptDownloadsUserSet && current.interceptDownloads!==true)await api.storage.local.set({interceptDownloads:true});
+    if(!current.interceptDownloadsUserSet && current.interceptDownloads!==true){
+      // Re-read: a popup toggle during the await above must win.
+      const again=await api.storage.local.get(['interceptDownloadsUserSet']);
+      if(!again.interceptDownloadsUserSet)await api.storage.local.set({interceptDownloads:true});
+    }
   } catch {}
 }
 ensureInterceptDefault();
@@ -297,13 +314,13 @@ api.runtime.onInstalled.addListener(async () => {
   try {
     await ensureInterceptDefault();
     await api.contextMenus.removeAll();
-    api.contextMenus.create({id: 'awesome-link', title: 'Download with ST Download Manager', contexts: ['link', 'video', 'audio']});
-    api.contextMenus.create({id: 'awesome-page', title: 'Find downloadable links on this page', contexts: ['page']});
+    api.contextMenus.create({id: 'st-download-link', title: 'Download with ST Download Manager', contexts: ['link', 'video', 'audio']});
+    api.contextMenus.create({id: 'st-download-page', title: 'Find downloadable links on this page', contexts: ['page']});
   } catch (error) { await api.storage.local.set({lastError: error.message}); }
 });
 api.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'awesome-page') { await api.tabs.sendMessage(tab.id, {action: 'collectLinks'}); await api.action.setBadgeText({tabId: tab.id, text: 'LINK'}); return; }
+    if (info.menuItemId === 'st-download-page') { await api.tabs.sendMessage(tab.id, {action: 'collectLinks'}, {frameId: 0}); await api.action.setBadgeText({tabId: tab.id, text: 'LINK'}); return; }
     await enqueue({url: info.linkUrl || info.srcUrl, referer: tab?.url},tab?.id);
     await api.action.setBadgeText({tabId: tab.id, text: 'OK'});
   } catch (e) {
@@ -371,11 +388,13 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       return enqueue({...message.item, referer: sender.tab?.url || message.item?.referer},tabId);
     }
     if (message.action === 'list' && !sender.tab) {
+      checkDesktopVersion();
       await serial;
       const data = await api.storage.session.get(CACHE_KEY);
       return {ok: true, items: data[CACHE_KEY]?.[message.tabId] || []};
     }
     if (message.action === 'listForTab' && !sender.tab) {
+      checkDesktopVersion();
       // M19: the popup asks for a tab's YouTube choices the same way the
       // in-page menu does, so it shows labelled SABR formats, not raw URLs.
       await serial;
@@ -403,7 +422,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
 });
 const pendingHandoffs=new Map();
 function sharedHandoff(url,item){
-  const key=JSON.stringify([item.tabId,item.referrer||'',url]);
+  const key=JSON.stringify([item.tabId,item.referrer||'',url,item.filename?.split(/[\\/]/).pop()||'']);
   let pending=pendingHandoffs.get(key);if(pending)return pending;
   pending=enqueue({url,filename:item.filename?.split(/[\\/]/).pop(),referer:item.referrer},item.tabId).finally(()=>pendingHandoffs.delete(key));
   pendingHandoffs.set(key,pending);pending.catch(()=>{});return pending;
@@ -417,6 +436,10 @@ api.downloads.onCreated.addListener(async item => {
     // a legacy auto-written false (no userSet flag) still intercepts.
     const interceptDownloads = settings.interceptDownloadsUserSet ? settings.interceptDownloads===true : true;
     if (!interceptDownloads || !httpUrl(url) || item.state==='complete' || item.state==='interrupted' || item.byExtensionId===api.runtime.id) return;
+    // Private-window downloads must stay private: never send their URL or
+    // captured headers to the desktop history. Extension packages (.crx)
+    // are installs the browser must finish itself.
+    if (item.incognito || /\.crx(?:[?#]|$)/i.test(url)) return;
     // This URL is now known to be downloadable, so its captured headers may
     // be retained for the handoff (H12).
     promoteHeaders(item.tabId, url);
@@ -429,9 +452,13 @@ api.downloads.onCreated.addListener(async item => {
       if (current[0]?.state==='complete') return;
     }
     await sharedHandoff(url,item);accepted=true;
-    await api.downloads.cancel(item.id);
+    try { await api.downloads.cancel(item.id); }
+    catch { await api.downloads.cancel(item.id); }
   } catch (e) {
-    if(paused&&!accepted)await api.downloads.resume(item.id).catch(()=>{});
-    await api.storage.local.set({lastError:accepted?`The browser download could not be canceled; ST Download Manager continues the transfer: ${friendlyError(e.message)}`:`Browser download was kept: ${friendlyError(e.message)}`});
+    // Never strand a paused browser download: if cancel failed after the
+    // desktop accepted, resume the browser copy (a duplicate file is
+    // recoverable; a forever-paused download is not).
+    if(paused)await api.downloads.resume(item.id).catch(()=>{});
+    await api.storage.local.set({lastError:accepted?`The browser download could not be canceled and was resumed; ST Download Manager also continues the transfer: ${friendlyError(e.message)}`:`Browser download was kept: ${friendlyError(e.message)}`});
   }
 });

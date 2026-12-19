@@ -126,3 +126,26 @@ test('bridge config is found where the desktop actually writes it',async t=>{
   t.after(()=>{ if(previous===undefined)delete process.env.APPDATA; else process.env.APPDATA=previous; });
   assert.deepEqual(readBridge(undefined,path.join(root,'missing-launch.json')),config);
 });
+
+test('extensionVersion is validated and forwarded; reserved filenames rejected', () => {
+  const { sanitizeRequest } = require('./native-host.cjs');
+  assert.equal(sanitizeRequest({action:'download',url:'https://example.com/f.zip',extensionVersion:'0.1.12'}).extensionVersion,'0.1.12');
+  assert.throws(() => sanitizeRequest({action:'download',url:'https://example.com/f.zip',extensionVersion:'x'}), /version/i);
+  assert.throws(() => sanitizeRequest({action:'download',url:'https://example.com/f.zip',filename:'CON.zip'}), /filename/i);
+  assert.throws(() => sanitizeRequest({action:'download',url:'https://example.com/f.zip',filename:'file.zip '}), /filename/i);
+});
+
+test('readBridge falls through an invalid candidate to a valid one', async () => {
+  const fs = require('node:fs/promises');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { readBridge } = require('./native-host.cjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'st-bridge-'));
+  const bad = path.join(dir, 'bad.json');
+  const good = path.join(dir, 'good.json');
+  const launch = path.join(dir, 'desktop-launch.json');
+  await fs.writeFile(bad, '{corrupt');
+  await fs.writeFile(good, JSON.stringify({port: 45678, token: 'a'.repeat(32)}));
+  await fs.writeFile(launch, JSON.stringify({bridgeConfigPath: good}));
+  assert.equal(readBridge(bad, launch).port, 45678);
+});

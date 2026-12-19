@@ -31,7 +31,7 @@ for(const mode of ['throw','reject']){
     const h=harness('youtube-relay.js',mode);
     const callback=[...h.callbacks][0];let reply;
     callback({action:'refreshPlayer'},{id:'test-extension'},value=>{reply=value;});
-    await h.events.get('message')({source:h.context.window,origin:h.context.location.origin,data:{type:'awesome-player-response',data:{videoId:'wLdZWyLOJCI',formats:[]}}});
+    await h.events.get('message')({source:h.context.window,origin:h.context.location.origin,data:{type:'st-player-response',data:{videoId:'wLdZWyLOJCI',formats:[]}}});
     assert.equal(h.calls,1);assert.equal(h.callbacks.size,0);assert.equal(h.events.size,0);assert.equal(reply.ok,false);
   });
 }
@@ -47,7 +47,7 @@ test('YouTube relay keeps asking for the player until it answers',async()=>{
   await new Promise(resolve=>setTimeout(resolve,1300));
   assert.ok(h.dispatches>=3);
   assert.equal(reply,undefined);
-  await h.events.get('message')({source:h.context.window,origin:h.context.location.origin,data:{type:'awesome-player-response',data:{videoId:'wLdZWyLOJCI',formats:[]}}});
+  await h.events.get('message')({source:h.context.window,origin:h.context.location.origin,data:{type:'st-player-response',data:{videoId:'wLdZWyLOJCI',formats:[]}}});
   assert.equal(reply.ok,true);
   const after=h.dispatches;
   await new Promise(resolve=>setTimeout(resolve,700));

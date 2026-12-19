@@ -9,7 +9,7 @@
     // so the popup/menu shows the reason instead of failing after the click.
     // A master playlist cannot tell whether its variants are live/encrypted
     // without fetching each one, so only the fetched manifest itself is judged.
-    const encrypted=lines.some(line=>line.startsWith('#EXT-X-KEY:'));
+    const encrypted=lines.some(line=>line.startsWith('#EXT-X-KEY:') && !/METHOD=NONE\b/i.test(line));
     const isMediaPlaylist=lines.some(line=>line.startsWith('#EXTINF:'));
     const live=isMediaPlaylist&&!lines.some(line=>line.startsWith('#EXT-X-ENDLIST'));
     const blockedReason=encrypted?'Encrypted HLS streams are not supported.':live?'Live HLS streams are not supported.':'';
@@ -29,7 +29,7 @@
       variants.push({url:url.href,audioUrl:externalAudio.get(a.AUDIO),quality:resolution?`${resolution[2]}p`:'',bitrate:Number.isSafeInteger(bitrate)&&bitrate>0?bitrate:0,codecs:(a.CODECS||'').slice(0,200),mime:'application/vnd.apple.mpegurl',format:'HLS',separateAudio,unsupported:!!blockedReason,reason:blockedReason});
     }
     if(!variants.length) variants.push({url:new URL(baseUrl).href,quality:'',bitrate:0,mime:'application/vnd.apple.mpegurl',format:'HLS',unsupported:!!blockedReason,reason:blockedReason});
-    for (const item of variants) if (item.codecs || item.quality || item.audioUrl) item.masterUrl=baseUrl;
+    for (const item of variants) item.masterUrl=baseUrl;
     return variants;
   }
   root.parseHlsMaster=parseHlsMaster;

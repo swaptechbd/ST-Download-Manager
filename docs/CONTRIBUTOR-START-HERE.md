@@ -116,7 +116,7 @@ npm test
 
 The test command uses Node's built-in test runner and discovers test files under `tests/`, `integration/`, and `extension/`. The current suite includes regression coverage for transfer integrity and recovery, HLS/SABR handling, HTTP redirects, browser media selection and lifecycle, native-host validation, and resource handling.
 
-The manifest/reference regression test added in [#55](https://github.com/Ahmadkhattak1/awesome-downloader/pull/55) already checks local files referenced by the extension manifests and renderer/extension HTML, and syntax-checks the renderer and browser entry scripts. Do not add a duplicate renderer syntax-only check; extend the existing test when a genuinely uncovered reference or entry point is introduced.
+The manifest/reference regression test already checks local files referenced by the extension manifests and renderer/extension HTML, and syntax-checks the renderer and browser entry scripts. Do not add a duplicate renderer syntax-only check; extend the existing test when a genuinely uncovered reference or entry point is introduced.
 
 For a focused check, run the relevant file directly, for example:
 

@@ -16,7 +16,7 @@
   }
   async function onPlayer(event){
     if(!connected())return;
-    if(event.source!==window || event.origin!==location.origin || event.data?.type!=='awesome-player-response')return;
+    if(event.source!==window || event.origin!==location.origin || event.data?.type!=='st-player-response')return;
     const data=event.data.data;
     if(!data || !/^[\w-]{11}$/.test(data.videoId||'') || !Array.isArray(data.formats) || data.formats.length>150)return;
     try{
@@ -34,10 +34,10 @@
     let timer,interval;
     const done=(ok=true)=>{clearTimeout(timer);clearInterval(interval);pending.delete(done);try{respond({ok});}catch{}};
     pending.add(done);
-    const ask=()=>{if(!connected())return;dispatchEvent(new Event('awesome-request-player'));};
+    const ask=()=>{if(!connected())return;dispatchEvent(new Event('st-request-player'));};
     ask();interval=setInterval(ask,ASK_INTERVAL_MS);timer=setTimeout(()=>done(false),ASK_TIMEOUT_MS);
     return true;
   }
   api.runtime.onMessage.addListener(onMessage);
-  dispatchEvent(new Event('awesome-request-player'));
+  dispatchEvent(new Event('st-request-player'));
 })();

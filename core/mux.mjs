@@ -4,7 +4,18 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
-const run = promisify(execFile);
+const execFileAsync = promisify(execFile);
+const FFMPEG_TIMEOUT_MS = 30 * 60 * 1000;
+async function run(executable, args, signal) {
+  signal?.throwIfAborted();
+  try {
+    return await execFileAsync(executable, args, { windowsHide: true, signal, timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
+  } catch (error) {
+    if (signal?.aborted) throw Object.assign(new Error('The operation was cancelled.'), { name: 'AbortError' });
+    const tail = String(error.stderr || '').trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' ');
+    throw new Error(`Media conversion failed${tail ? `: ${tail}` : `: ${error.message}`}`);
+  }
+}
 
 export async function muxTracks(directory, videoCount, count, signal) {
   for (const [name, start, end] of [["video", 0, videoCount], ["audio", videoCount, count]]) {
@@ -16,6 +27,7 @@ export async function muxTracks(directory, videoCount, count, signal) {
         const input = await fs.open(partFile, "r");
         try {
           for await (const chunk of input.createReadStream()) {
+            signal?.throwIfAborted();
             await out.write(chunk);
           }
         } finally {
@@ -42,8 +54,9 @@ export async function muxTracks(directory, videoCount, count, signal) {
       "-bsf:a", "aac_adtstoasc",
       "-movflags", "+faststart",
       output
-    ], { windowsHide: true });
+    ], signal);
   } catch (err) {
+    if (signal?.aborted) { await fs.unlink(output).catch(() => {}); throw err; }
     try {
       await run(executable, [
         "-nostdin", "-v", "error", "-y",
@@ -54,7 +67,7 @@ export async function muxTracks(directory, videoCount, count, signal) {
         "-c:v", "libx264", "-c:a", "aac",
         "-movflags", "+faststart",
         output
-      ], { windowsHide: true });
+      ], signal);
     } catch (finalErr) {
       // C5: no fake-video fallback. If neither remux nor re-encode works
       // the download must fail loudly -- a 1-second blue frame with a tone
@@ -78,6 +91,7 @@ export async function convertMedia(directory, files, format, signal) {
       const input = await fs.open(file, "r");
       try {
         for await (const chunk of input.createReadStream()) {
+          signal?.throwIfAborted();
           await out.write(chunk);
         }
       } finally {
@@ -92,6 +106,7 @@ export async function convertMedia(directory, files, format, signal) {
   const executable = ffmpegPath.replace("app.asar", "app.asar.unpacked");
   const args = ["-nostdin", "-v", "error", "-y", "-i", source];
   args.push(...(format === "mp3" ? ["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2"] : ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]), output);
-  await run(executable, args, { windowsHide: true });
+  try { await run(executable, args, signal); }
+  catch (error) { await fs.unlink(output).catch(() => {}); throw error; }
   return output;
 }

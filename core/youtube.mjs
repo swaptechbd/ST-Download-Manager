@@ -31,7 +31,7 @@ export function choicesFromInfo(info,url) {
     const paired=f.acodec==='none';
     return {url,provider:'youtube',youtubeFormat:String(f.format_id)+(paired?'+'+audio.format_id:''),format:'MP4',quality:f.height+'p',fps:f.fps||0,audioState:'Video + audio',title,outputFormat:'mp4',estimatedSize:(f.filesize||f.filesize_approx||0)+(paired?(audio.filesize||audio.filesize_approx||0):0),duration:info.duration||0};
   });
-  if(audio)result.push({url,provider:'youtube',youtubeFormat:'audio:'+audio.format_id,format:'MP3',quality:'',audioState:'Audio only',title,outputFormat:'mp3',duration:info.duration||0});
+  if(audio)result.push({url,provider:'youtube',youtubeFormat:'audio:'+audio.format_id,format:'MP3',quality:'',audioState:'Audio only',title,outputFormat:'mp3',estimatedSize:audio.filesize||audio.filesize_approx||0,duration:info.duration||0});
   if(!result.length)throw new Error('No downloadable video/audio formats were found. This video may require sign-in or may be unavailable.');
   return result;
 }
@@ -45,19 +45,21 @@ export function youtubeError(raw) {
   const errorLine=message.split(/\r?\n/).findLast(line=>line.startsWith('ERROR:'))||message;
   return new Error(errorLine.replace(/https?:\/\/\S+/g,'[URL]').trim().slice(0,700)||'YouTube download failed.');
 }
-function run(args,{signal,onLine,timeout=120000}={}) {
+function run(args,{signal,onLine,timeout=120000,stallMs=0}={}) {
   return new Promise((resolve,reject)=>{
     const env={...process.env};if(process.versions.electron)env.ELECTRON_RUN_AS_NODE='1';
     const child=spawn(executable(),['--ignore-config','--no-playlist','--no-colors','--js-runtimes','node:'+process.execPath,...args],{windowsHide:true,env,signal,stdio:['ignore','pipe','pipe']});
     let output='',error='',pending='',overflow=false;
     const timer=timeout?setTimeout(()=>{error='YouTube request timed out.';child.kill();},timeout):null;
-    child.stdout.on('data',chunk=>{
+    let lastActivity=Date.now();
+    const stallTimer=stallMs?setInterval(()=>{if(Date.now()-lastActivity>stallMs){error='YouTube download stalled: no progress for 5 minutes.';child.kill();}},10000):null;
+    child.stdout.on('data',chunk=>{lastActivity=Date.now();
       if(onLine){pending+=chunk;let at;while((at=pending.indexOf('\n'))>=0){onLine(pending.slice(0,at));pending=pending.slice(at+1);}if(pending.length>1048576){overflow=true;child.kill();}}
       else {output+=chunk;if(output.length>32*1024*1024){overflow=true;child.kill();}}
     });
     child.stderr.on('data',chunk=>{error=(error+chunk).slice(-4000);});
-    child.on('error',e=>{clearTimeout(timer);reject(e);});
-    child.on('close',code=>{clearTimeout(timer);if(signal?.aborted)return reject(signal.reason);if(code===0&&!overflow)resolve(output);else reject(youtubeError(overflow?'YouTube response exceeded its size limit.':error));});
+    child.on('error',e=>{clearTimeout(timer);clearInterval(stallTimer);reject(e);});
+    child.on('close',code=>{clearTimeout(timer);clearInterval(stallTimer);if(signal?.aborted)return reject(signal.reason);if(code===0&&!overflow)resolve(output);else reject(youtubeError(overflow?'YouTube response exceeded its size limit.':error));});
   });
 }
 const cache=new Map();
@@ -81,18 +83,27 @@ export async function youtubeFormats(input) {
 }
 export async function downloadYoutube({url,formatKey,directory,signal,onProgress,onMetadata,speedLimitKbps=0}) {
   const formats=await youtubeFormats(url);signal.throwIfAborted();
-  const choice=formatKey?formats.find(f=>f.youtubeFormat===formatKey):formats.find(f=>f.format==='MP4');
+  let choice;
+  if (!formatKey) choice = formats.find(f=>f.format==='MP4');
+  else if (formatKey === 'audio') choice = formats.find(f=>f.youtubeFormat.startsWith('audio:'));
+  else if (formatKey.startsWith('height:')) {
+    const wanted = Number(formatKey.slice(7));
+    const videos = formats.filter(f=>f.format==='MP4');
+    choice = videos.find(f=>parseInt(f.quality) === wanted)
+      || videos.filter(f=>parseInt(f.quality) <= wanted).sort((a,b)=>parseInt(b.quality)-parseInt(a.quality))[0]
+      || videos.sort((a,b)=>parseInt(a.quality)-parseInt(b.quality))[0];
+  } else choice = formats.find(f=>f.youtubeFormat===formatKey);
   if(!choice)throw new Error('This YouTube format is no longer available. Refresh the video menu.');
   onMetadata?.(choice);
   const audio=choice.youtubeFormat.startsWith('audio:');
-  const args=['--newline','--progress','--progress-delta','0.5','--progress-template','download:ADPROGRESS:%(progress)j','--ffmpeg-location',ffmpeg.replace('app.asar','app.asar.unpacked'),'-f',audio?choice.youtubeFormat.slice(6):choice.youtubeFormat,'-o',path.join(directory,'media.%(ext)s')];
+  const args=['--max-filesize','1T','--newline','--progress','--progress-delta','0.5','--progress-template','download:ADPROGRESS:%(progress)j','--ffmpeg-location',ffmpeg.replace('app.asar','app.asar.unpacked'),'-f',audio?choice.youtubeFormat.slice(6):choice.youtubeFormat,'-o',path.join(directory,'media.%(ext)s')];
   if(speedLimitKbps)args.push('--limit-rate',String(speedLimitKbps*1024));
   args.push(...(audio?['--extract-audio','--audio-format','mp3']:['--merge-output-format','mp4']),youtubeUrl(url));
   // M5: a download must never run forever. Two hours is enough for a large
   // video even on a slow link; a stalled yt-dlp process is killed instead
   // of holding a download slot indefinitely (previously timeout: 0).
   const finished=new Map();let completedBytes=0;
-  await run(args,{signal,timeout:2*60*60*1000,onLine:line=>{
+  await run(args,{signal,timeout:0,stallMs:5*60*1000,onLine:line=>{
     if(!line.startsWith('ADPROGRESS:'))return;
     try {
       const p=JSON.parse(line.slice(11));const key=p.filename||p.tmpfilename||'media';
@@ -102,7 +113,14 @@ export async function downloadYoutube({url,formatKey,directory,signal,onProgress
       onProgress?.({downloaded:completedBytes+current,total:choice.estimatedSize||null,speed:Number(p.speed)||0,status:p.status==='finished'?'assembling':'downloading',estimated:true});
     }catch{}
   }});
-  const output=path.join(directory,'media.'+(audio?'mp3':'mp4'));
-  const stat=await fs.stat(output);if(!stat.size)throw new Error('YouTube returned an empty file.');
+  let output=path.join(directory,'media.'+(audio?'mp3':'mp4'));
+  let stat=await fs.stat(output).catch(()=>null);
+  if(!stat){
+    // yt-dlp may keep another container when merging is impossible.
+    const names=(await fs.readdir(directory)).filter(n=>n.startsWith('media.')&&!n.endsWith('.part'));
+    if(names.length===1){output=path.join(directory,names[0]);stat=await fs.stat(output);}
+  }
+  if(!stat||!stat.size)throw new Error('YouTube returned an empty file.');
+  if(stat.size>1024**4)throw new Error('YouTube download exceeds the download size limit.');
   return {output,size:stat.size,choice};
 }

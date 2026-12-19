@@ -21,3 +21,11 @@ test('live and encrypted HLS playlists are labelled unsupported, VOD is not',()=
   const vod=parseHlsMaster('#EXTM3U\n#EXTINF:5,\nchunk.ts\n#EXT-X-ENDLIST','https://example.com/vod.m3u8');
   assert.equal(vod[0].unsupported,false);assert.equal(vod[0].reason,'');
 });
+
+test('METHOD=NONE key is not encrypted and bare variants keep masterUrl',()=>{
+  const {parseHlsMaster}=require('./hls.js');
+  const none=parseHlsMaster('#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n','https://example.com/live.m3u8');
+  assert.equal(none[0].unsupported,false);
+  const bare=parseHlsMaster('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant.m3u8\n','https://example.com/master.m3u8');
+  assert.equal(bare[0].masterUrl,'https://example.com/master.m3u8');
+});

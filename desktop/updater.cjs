@@ -1,14 +1,11 @@
 // ST Download Manager — update handling.
 // Single source of truth for the release repository (C2/H6): every updater
 // path in this app reads REPO from here, never a hardcoded owner/repo.
-// electron-updater is NOT a dependency of this project (another worker owns
-// dependencies), so the live path is the safe hand-rolled controller below
+// The live path is the safe hand-rolled controller below
 // (createSafeUpdateController): https-only, redirect/size limits, semver
 // comparison (no downgrades), safe asset filenames, and SHA-256 verification
 // against the release's SHA256SUMS.txt — fail-closed when the checksum file
-// or the asset entry is missing. createUpdateController (electron-updater
-// adapter) is kept for a future build that adds electron-updater; it is not
-// used while the package is absent.
+// or the asset entry is missing. There is no electron-updater path.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -22,6 +19,7 @@ const MAX_INSTALLER_BYTES = 512 * 1024 * 1024;
 const MAX_SUMS_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const FETCH_TIMEOUT_MS = 15000;
+const LAUNCH_CHECK_DELAY_MS = 20000;
 
 function noPublishedRelease(error) {
   const message = error?.message || String(error || '');
@@ -106,19 +104,24 @@ async function fetchLimited(url, { maxBytes, timeoutMs = FETCH_TIMEOUT_MS, fetch
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res;
-    try { res = await fetchImpl(current, { headers: { 'User-Agent': BRAND, Accept: 'application/vnd.github.v3+json' }, signal: controller.signal, redirect: 'manual' }); }
-    catch (error) { clearTimeout(timer); if (error?.name === 'AbortError') throw new Error('The update check timed out.'); throw error; }
-    finally { clearTimeout(timer); }
-    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-      current = new URL(res.headers.get('location'), current).toString();
-      continue;
-    }
-    if (!res.ok) throw new Error(`GitHub Releases responded with HTTP ${res.status}`);
-    const length = Number(res.headers.get('content-length'));
-    if (Number.isFinite(length) && length > maxBytes) throw new Error('The update file is larger than expected.');
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw new Error('The update file is larger than expected.');
-    return { status: res.status, headers: res.headers, body: buf };
+    try {
+      res = await fetchImpl(current, { headers: { 'User-Agent': BRAND, Accept: 'application/vnd.github.v3+json' }, signal: controller.signal, redirect: 'manual' });
+      if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+        current = new URL(res.headers.get('location'), current).toString();
+        continue;
+      }
+      if (!res.ok) throw new Error(`GitHub Releases responded with HTTP ${res.status}`);
+      const length = Number(res.headers.get('content-length'));
+      if (Number.isFinite(length) && length > maxBytes) throw new Error('The update file is larger than expected.');
+      // The abort timer stays armed until the body is fully read: a CDN
+      // that stalls mid-body must time out, not hang the update forever.
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw new Error('The update file is larger than expected.');
+      return { status: res.status, headers: res.headers, body: buf };
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error('The update check timed out.');
+      throw error;
+    } finally { clearTimeout(timer); }
   }
   throw new Error('Too many redirects while checking for updates.');
 }
@@ -146,6 +149,7 @@ function releaseFromTag(tag) {
     version: tag.replace(/^v/i, '').trim(),
     htmlUrl: `https://github.com/${REPO}/releases/tag/${encodeURIComponent(tag)}`,
     exeAsset: { name: SETUP_ASSET_NAME, browser_download_url: `${downloadBase}/${SETUP_ASSET_NAME}` },
+    portableAsset: { name: `ST.Download.Manager-Windows-${tag.replace(/^v/i, '').trim()}.exe`, browser_download_url: `${downloadBase}/ST.Download.Manager-Windows-${tag.replace(/^v/i, '').trim()}.exe` },
     sumsAsset: { name: SUMS_ASSET_NAME, browser_download_url: `${downloadBase}/${SUMS_ASSET_NAME}` }
   };
 }
@@ -171,12 +175,15 @@ async function fetchLatestRelease({ fetchImpl = fetch } = {}) {
 // asset, no entry for the file, or a mismatch all abort without installing.
 async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, fetchImpl = fetch, onProgress } = {}) {
   const fileName = sanitizeAssetName(exeAsset?.name);
-  if (!fileName || !/setup/i.test(fileName)) throw new Error('This release has no Setup installer to download. Update cancelled.');
+  if (!fileName) throw new Error('This release has no installer to download. Update cancelled.');
   if (!sumsAsset?.browser_download_url) throw new Error('This release has no SHA256SUMS.txt, so the installer cannot be verified. Update cancelled.');
   const sums = parseSha256Sums((await fetchLimited(sumsAsset.browser_download_url, { maxBytes: MAX_SUMS_BYTES, fetchImpl })).body.toString('utf8'));
   const expected = lookupSha256(sums, exeAsset.name);
   if (!expected) throw new Error('SHA256SUMS.txt has no entry for the installer. Update cancelled.');
-  const tempPath = path.join(tempDirectory, fileName);
+  // Private per-run directory: a predictable shared temp path let two
+  // concurrent installs interleave writes into the file that gets spawned.
+  const privateDir = fs.mkdtempSync(path.join(tempDirectory, 'st-update-'));
+  const tempPath = path.join(privateDir, fileName);
   const hash = crypto.createHash('sha256');
   let received = 0;
   let current = exeAsset.browser_download_url;
@@ -184,11 +191,11 @@ async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, f
     const parsed = new URL(current);
     if (parsed.protocol !== 'https:') throw new Error('Update downloads must use https.');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 60000);
+    let timer = setTimeout(() => controller.abort(), 60000);
+    const armIdleTimer = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), 60000); };
     let res;
     try { res = await fetchImpl(current, { headers: { 'User-Agent': BRAND }, signal: controller.signal, redirect: 'manual' }); }
     catch (error) { clearTimeout(timer); if (error?.name === 'AbortError') throw new Error('The update download timed out.'); throw error; }
-    finally { clearTimeout(timer); }
     if (res.status >= 300 && res.status < 400 && res.headers.get('location')) { current = new URL(res.headers.get('location'), current).toString(); continue; }
     if (!res.ok) throw new Error(`Failed to download update installer: HTTP ${res.status}`);
     const length = Number(res.headers.get('content-length'));
@@ -204,6 +211,7 @@ async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, f
             const chunk = Buffer.from(value);
             received += chunk.length;
             if (received > MAX_INSTALLER_BYTES) { try { await reader.cancel(); } catch {} out.destroy(new Error('The update file is larger than expected.')); return; }
+            armIdleTimer();
             hash.update(chunk);
             if (!out.write(chunk)) await new Promise(r => out.once('drain', r));
             onProgress?.(received, length || null);
@@ -212,7 +220,7 @@ async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, f
         } catch (error) { out.destroy(error); reject(error); }
       };
       out.on('error', reject);
-      pump().catch(reject);
+      pump().then(() => clearTimeout(timer), error => { clearTimeout(timer); reject(error?.name === 'AbortError' ? new Error('The update download timed out.') : error); });
     });
     const actual = hash.digest('hex');
     if (!crypto.timingSafeEqual(Buffer.from(actual, 'utf8'), Buffer.from(expected, 'utf8'))) {
@@ -224,102 +232,18 @@ async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, f
   throw new Error('Too many redirects while downloading the update.');
 }
 
-// --- electron-updater adapter (kept for a future build that adds the package) ---
-function createUpdateController({ autoUpdater, app, dialog, getWindow, activeDownloadCount = () => 0, notify = () => {}, installUpdate }) {
-  let checkMode = null;
-  let checking = false;
-  let promptOpen = false;
-  let available = null;
-  let lastError = null;
-
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = false;
-  autoUpdater.allowPrerelease = app.getVersion().includes('-');
-
-  const messageBox = options => {
-    const parent = getWindow?.();
-    return parent && !parent.isDestroyed?.() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
-  };
-  const showCurrentVersion = () => messageBox({ type: 'info', title: 'No updates available', message: `${BRAND} is up to date.`, detail: `You are using version ${app.getVersion()}.`, buttons: ['Close'] });
-  const showError = async (error, requestedMode = checkMode) => {
-    if (error === lastError) return;
-    lastError = error;
-    checking = false;
-    checkMode = null;
-    const interactive = requestedMode === 'manual';
-    if (noPublishedRelease(error)) {
-      if (interactive) await showCurrentVersion();
-      return;
-    }
-    if (!interactive) return;
-    await messageBox({ type: 'error', title: 'Could not check for updates', message: `${BRAND} could not check for updates.`, detail: friendlyUpdateError(error), buttons: ['Close'] });
-  };
-  const promptForAvailableUpdate = async info => {
-    if (promptOpen) return;
-    promptOpen = true;
-    try {
-      const result = await messageBox({ type: 'info', title: 'Update available', message: `${BRAND} ${info.version} is available.`, detail: 'Download it now? You can continue using the app while it downloads.', buttons: ['Download update', 'Later'], defaultId: 0, cancelId: 1, noLink: true });
-      if (result.response === 0) await autoUpdater.downloadUpdate();
-    } catch (error) { await showError(error, 'manual'); }
-    finally { promptOpen = false; }
-  };
-
-  autoUpdater.on('update-available', info => {
-    const requestedMode = checkMode;
-    checking = false;
-    checkMode = null;
-    available = info;
-    if (requestedMode === 'manual') promptForAvailableUpdate(info);
-    else notify(`${BRAND} update available`, `Version ${info.version} is ready to download.`, () => promptForAvailableUpdate(info));
-  });
-  autoUpdater.on('update-not-available', async () => {
-    const requestedMode = checkMode;
-    checking = false;
-    checkMode = null;
-    if (requestedMode === 'manual') await showCurrentVersion();
-  });
-  autoUpdater.on('update-downloaded', async info => {
-    const active = activeDownloadCount();
-    const detail = active ? `${active} download${active === 1 ? ' is' : 's are'} active. Choose Later to let them finish before restarting.` : `Restart ${BRAND} to install the update. Your download history and settings will be kept.`;
-    const result = await messageBox({ type: 'info', title: 'Update ready', message: `${BRAND} ${info.version} is ready to install.`, detail, buttons: ['Restart and install', 'Later'], defaultId: active ? 1 : 0, cancelId: 1, noLink: true });
-    if (result.response === 0) await installUpdate();
-  });
-  autoUpdater.on('error', error => showError(error, checkMode));
-
-  const check = async ({ manual = false } = {}) => {
-    if (!app.isPackaged) {
-      if (manual) await messageBox({ type: 'info', title: 'Updates are unavailable in development', message: 'Update checks run in installed builds.', buttons: ['Close'] });
-      return { status: 'unavailable', hasUpdate: false, current: currentVersionOf(app) };
-    }
-    if (available) {
-      if (manual) await promptForAvailableUpdate(available);
-      return { status: 'ok', hasUpdate: true, latest: `v${available.version}`, current: `v${currentVersionOf(app)}` };
-    }
-    if (checking) return { status: 'checking', hasUpdate: false, current: `v${currentVersionOf(app)}` };
-    const requestedMode = manual ? 'manual' : 'background';
-    checkMode = requestedMode;
-    checking = true;
-    lastError = null;
-    try { await autoUpdater.checkForUpdates(); }
-    catch (error) { await showError(error, requestedMode); }
-    return { status: 'ok', hasUpdate: Boolean(available), latest: available ? `v${available.version}` : undefined, current: `v${currentVersionOf(app)}` };
-  };
-  const start = () => {
-    const recurring = setInterval(() => check(), CHECK_INTERVAL_MS);
-    recurring.unref?.();
-    return () => clearInterval(recurring);
-  };
-  return { check, start, promptForAvailableUpdate, available: () => available };
-}
-
 // --- Safe hand-rolled controller (the live path: no electron-updater) ---
 // check() never shows a dialog: it returns a structured result and the
 // renderer renders the three states distinctly (update / up to date /
 // could-not-check, H7). installUpdate() downloads + verifies, then asks
 // before restarting into the installer.
-function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, activeDownloadCount = () => 0, notify = () => {}, fetchImpl = fetch }) {
+function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, activeDownloadCount = () => 0, notify = () => {}, fetchImpl = fetch, env = process.env }) {
   let available = null;
   let promptOpen = false;
+  let installPromise = null;
+  // electron-builder portable runs set these; a portable copy must update
+  // to the portable asset, not install the NSIS build and loop forever.
+  const isPortable = Boolean(env.PORTABLE_EXECUTABLE_DIR || env.PORTABLE_EXECUTABLE_FILE);
   const messageBox = options => {
     const parent = getWindow?.();
     return parent && !parent.isDestroyed?.() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
@@ -331,17 +255,27 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
       const release = await fetchLatestRelease({ fetchImpl });
       const hasUpdate = isNewerVersion(release.version, current);
       available = hasUpdate ? release : null;
-      return { status: 'ok', hasUpdate, latest: release.tag.startsWith('v') ? release.tag : `v${release.version}`, current: `v${current}`, downloadUrl: release.exeAsset?.browser_download_url || release.htmlUrl, fileName: sanitizeAssetName(release.exeAsset?.name) || `ST-Download-Manager-${release.tag}.exe`, htmlUrl: release.htmlUrl };
+      const asset = isPortable ? release.portableAsset : release.exeAsset;
+      return { status: 'ok', hasUpdate, latest: release.tag.startsWith('v') ? release.tag : `v${release.version}`, current: `v${current}`, downloadUrl: asset?.browser_download_url || release.htmlUrl, fileName: sanitizeAssetName(asset?.name) || `ST-Download-Manager-${release.tag}.exe`, htmlUrl: release.htmlUrl, portable: isPortable };
     } catch (error) {
       available = null;
       return { status: 'error', hasUpdate: false, current: `v${current}`, error: friendlyUpdateError(error) };
     }
   };
-  const installUpdate = async ({ downloadUrl, fileName, onProgress } = {}) => {
+  const installUpdate = (options = {}) => {
+    // Single-flight: manual + background prompts must never run two
+    // installer downloads at once.
+    if (!installPromise) {
+      installPromise = installUpdateOnce(options).finally(() => { installPromise = null; });
+    }
+    return installPromise;
+  };
+  const installUpdateOnce = async ({ downloadUrl, fileName, onProgress } = {}) => {
     const current = currentVersionOf(app);
     const release = available || await fetchLatestRelease({ fetchImpl }).catch(error => { throw new Error(friendlyUpdateError(error)); });
     if (!isNewerVersion(release.version, current)) throw new Error('No newer version is available.');
-    const exeAsset = release.exeAsset && (!downloadUrl || release.exeAsset.browser_download_url === downloadUrl) ? release.exeAsset : { name: sanitizeAssetName(fileName) || sanitizeAssetName(release.exeAsset?.name), browser_download_url: downloadUrl || release.exeAsset?.browser_download_url };
+    const wantedAsset = isPortable ? release.portableAsset : release.exeAsset;
+    const exeAsset = wantedAsset && (!downloadUrl || wantedAsset.browser_download_url === downloadUrl) ? wantedAsset : { name: sanitizeAssetName(fileName) || sanitizeAssetName(wantedAsset?.name), browser_download_url: downloadUrl || wantedAsset?.browser_download_url };
     if (!exeAsset?.browser_download_url) throw new Error('This release has no installer to download.');
     const verified = await downloadVerifiedInstaller({ exeAsset, sumsAsset: release.sumsAsset, tempDirectory: app.getPath('temp'), fetchImpl, onProgress });
     const active = activeDownloadCount();
@@ -350,7 +284,16 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
       : 'Your download history and settings will be kept.';
     const choice = await messageBox({ type: 'info', title: 'Update ready', message: `${BRAND} ${release.tag} is ready to install.`, detail: `The installer was verified (SHA-256). ${detail}`, buttons: ['Restart and install', 'Later'], defaultId: active ? 1 : 0, cancelId: 1, noLink: true });
     if (choice.response !== 0) { try { fs.unlinkSync(verified.tempPath); } catch {} return { installed: false }; }
-    spawn(verified.tempPath, [], { detached: true, stdio: 'ignore' }).unref();
+    // --updated tells the NSIS wizard this is an in-app update, so it skips
+    // the browser-setup page and its elevation prompt.
+    const child = spawn(verified.tempPath, isPortable ? [] : ['--updated'], { detached: true, stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      if (typeof child.once !== 'function') { resolve(); return; }
+      child.once('error', reject);
+      child.once('spawn', resolve);
+      setTimeout(resolve, 500).unref?.();
+    }).catch(error => { throw new Error(`The installer could not start: ${error.message}`); });
+    child.unref?.();
     app.quit();
     return { installed: true };
   };
@@ -364,14 +307,19 @@ function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, acti
     finally { promptOpen = false; }
   };
   const start = () => {
-    const recurring = setInterval(async () => {
+    const runCheck = async () => {
       const result = await check();
       if (result.hasUpdate && available) promptForAvailableUpdate(available);
-    }, CHECK_INTERVAL_MS);
+    };
+    // Check shortly after launch too: users who open/close the app daily
+    // would otherwise never reach the first 6-hour interval check.
+    const launchTimer = setTimeout(runCheck, LAUNCH_CHECK_DELAY_MS);
+    launchTimer.unref?.();
+    const recurring = setInterval(runCheck, CHECK_INTERVAL_MS);
     recurring.unref?.();
-    return () => clearInterval(recurring);
+    return () => { clearTimeout(launchTimer); clearInterval(recurring); };
   };
   return { check, installUpdate, start, promptForAvailableUpdate, available: () => available };
 }
 
-module.exports = { REPO, BRAND, SETUP_ASSET_NAME, SUMS_ASSET_NAME, CHECK_INTERVAL_MS, createUpdateController, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, normalizeAssetName, lookupSha256, isSetupAsset, selectSetupAsset, parseReleaseTag, releaseFromTag, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };
+module.exports = { REPO, BRAND, SETUP_ASSET_NAME, SUMS_ASSET_NAME, CHECK_INTERVAL_MS, LAUNCH_CHECK_DELAY_MS, createSafeUpdateController, compareVersions, isNewerVersion, sanitizeAssetName, parseSha256Sums, normalizeAssetName, lookupSha256, isSetupAsset, selectSetupAsset, parseReleaseTag, releaseFromTag, fetchLatestRelease, downloadVerifiedInstaller, noPublishedRelease, friendlyUpdateError };

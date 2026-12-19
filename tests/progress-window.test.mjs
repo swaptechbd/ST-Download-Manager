@@ -26,3 +26,9 @@ test('an unstarted confirmation cancels directly when its native close button is
   assert.equal(windows.shouldCancelReviewOnClose({status:'downloading'}),false);
   assert.equal(windows.shouldCancelReviewOnClose(null),false);
 });
+test('background show never restores, raises or focuses the window',()=>{
+  const calls=[];
+  const window={isDestroyed:()=>false,isMinimized:()=>true,isVisible:()=>true,restore:()=>calls.push('restore'),show:()=>calls.push('show'),showInactive:()=>calls.push('showInactive'),setAlwaysOnTop:()=>calls.push('top'),moveTop:()=>calls.push('moveTop'),focus:()=>calls.push('focus')};
+  windows.showProgress(window,{focus:false});
+  assert.deepEqual(calls,[]);
+});
