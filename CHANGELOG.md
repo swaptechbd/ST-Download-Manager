@@ -3,6 +3,25 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.13] — 2026-12-19
+
+Urgent regression fix for 0.1.12. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **Downloads start again:** 0.1.12's YouTube-picker change read an
+  undeclared `chosenFormat` variable on every Download File Info submit, so
+  normal downloads failed with "chosenFormat is not defined" and never
+  started. It is now declared and reset on each submit, so a YouTube
+  quality/audio choice also cannot leak into a later normal download.
+- **No more self-duplicate prompt:** a browser-intercepted download being
+  reviewed counted as a duplicate of itself and asked "Add it again
+  anyway?" before starting. The item under review is now excluded from the
+  duplicate check; genuinely separate duplicates still ask.
+- **Regression tests:** the real add-form submit handler is now executed in
+  the test suite for normal, review, YouTube, playlist, duplicate and
+  no-leak flows (fails on the 0.1.12 code with the exact error), and a
+  no-undef scan over renderer/extension/desktop/core is clean.
+
 ## [0.1.12] — 2026-12-19
 
 Total bug-fix release after a full A-to-Z audit. Name unchanged everywhere:

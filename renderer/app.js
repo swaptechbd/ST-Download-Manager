@@ -155,11 +155,15 @@ function expandWildcards(text) {
   };
 
   // ডুপ্লিকেট চেকার (M8): the live download list, by URL first, then filename.
+  // The browser-intercepted item being reviewed is already in the list with
+  // the same URL; it must not count as a duplicate of itself, or every
+  // intercepted download asks "Add it again anyway?" before it can start.
   window.checkDuplicateDownload = function(url, filename) {
     const norm = String(url || '').trim();
     if (!norm) return false;
-    if ((state?.downloads || []).some(d => d.url === norm)) return true;
-    if (filename) return (state?.downloads || []).some(d => d.filename === filename);
+    const others = (state?.downloads || []).filter(d => d.id !== pendingReviewId);
+    if (others.some(d => d.url === norm)) return true;
+    if (filename) return others.some(d => d.filename === filename);
     return false;
   };
 
@@ -881,6 +885,7 @@ $('#download-category').addEventListener('change',event => { const folder = stat
 $('#add-form').addEventListener('submit',async event => {
   event.preventDefault();
   const errorElement = $('#add-error'); errorElement.hidden = true;
+  let chosenFormat = null;
   const rawUrl = ($('#download-urls').value || '').trim();
     if (rawUrl.includes('list=') && (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be'))) {
       const plRes = await window.promptPlaylistVideos(rawUrl);
