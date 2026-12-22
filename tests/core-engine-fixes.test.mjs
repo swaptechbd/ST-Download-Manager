@@ -328,10 +328,3 @@ test('M6: an absurd Content-Length is refused before any byte is written', async
   const leftovers = await fs.readdir(path.join(root, 'downloads')).catch(e => e.code === 'ENOENT' ? [] : Promise.reject(e));
   assert.deepEqual(leftovers, []);
 });
-
-// DIAGNOSTIC (temporary): if this file's process is still alive after
-// 45s, dump active handles so a CI exit-hang names its culprit.
-setTimeout(() => {
-  console.error('ACTIVE HANDLES', process._getActiveHandles().map(h => h.constructor.name + (h._connectionKey ? ':' + h._connectionKey : '') + (h._idleTimeout ? ':timeout=' + h._idleTimeout : '')));
-  console.error('ACTIVE REQUESTS', process._getActiveRequests().map(r => r.constructor.name));
-}, 45000).unref();
