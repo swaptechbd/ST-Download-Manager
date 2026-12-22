@@ -3,6 +3,32 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.15] — 2026-12-22
+
+IDM-style direct interception. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **Browser download no longer starts first:** clicking a direct
+  file-download link (movie, zip, exe, pdf, …), a link with a
+  `download` attribute, or a link whose query string names the file is
+  now stopped in the page before the browser creates any download and
+  handed straight to ST Download Manager. Proven in real Chromium
+  with the unpacked extension: no browser download is created and the
+  browser never requests the file.
+- **Nothing is ever lost:** links the extension cannot know about in
+  advance (POST-generated files, opaque attachment URLs, blob/JS
+  downloads) keep the previous pause → handoff → cancel fallback, and
+  if the desktop app is not running or rejects a directly intercepted
+  click, the browser downloads the file itself instead.
+- Normal page links, images, Ctrl/Cmd/Shift/middle clicks, incognito
+  windows and `.crx` packages are never intercepted; turning the
+  popup's intercept toggle off restores plain browser downloads.
+- Authenticated same-site direct links keep working: the login cookie
+  the page's own requests already carried is sent through the same
+  header channel captured request headers already used (memory only,
+  never logged or stored). No new permission is requested, so the
+  installed extension updates in place without being disabled.
+
 ## [0.1.14] — 2026-12-22
 
 Two changes only: popups match the software UI, and 32-connection

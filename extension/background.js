@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.14';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.15';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
@@ -29,6 +29,17 @@ const now = () => Date.now();
 const HEADER_AUTH_TTL_MS = 60*1000, HEADER_ENTRY_TTL_MS = 5*60*1000, HEADER_PENDING_TTL_MS = 30*1000;
 const requestContext = new Map();
 const pendingHeaders = new Map();
+// Direct click interception happens before any request for the file URL,
+// so there is no captured Cookie header for that exact URL. The page's
+// own same-origin requests (starting with the page load) already carry
+// the login cookie, and webRequest already sees it; keep just that
+// cookie per tab+origin, memory only, same 5-minute TTL as
+// requestContext, so an authenticated same-site download link still
+// works when handed straight to the desktop. (The `cookies` permission
+// is deliberately NOT requested: adding a permission disables the
+// already-installed extension until the user re-accepts it, which
+// would break auto-capture entirely on update — verified in Chromium.)
+const originCookies = new Map();
 const mediaSeen = new Map();
 const MEDIA_URL_PATTERN = /\.(mp4|webm|mov|m4v|mp3|m4a|ogg|wav|m3u8|mpd|m4s|ts|aac|flac)(?:[?#]|$)/i;
 function isMediaCandidate(tabId, url) {
@@ -57,6 +68,10 @@ function promoteHeaders(tabId, url) {
 }
 function pruneHeaderStores() {
   const t = now();
+  for (const [tabId, origins] of originCookies) {
+    for (const [origin, entry] of origins) if (t - entry.at > HEADER_ENTRY_TTL_MS) origins.delete(origin);
+    if (!origins.size) originCookies.delete(tabId);
+  }
   for (const [tabId, tab] of pendingHeaders) {
     for (const [url, entry] of tab) if (t - entry.at > HEADER_PENDING_TTL_MS) tab.delete(url);
     if (!tab.size) pendingHeaders.delete(tabId);
@@ -69,7 +84,7 @@ function pruneHeaderStores() {
     if (!tab.size) requestContext.delete(tabId);
   }
 }
-function clearHeaderStores(tabId) { requestContext.delete(tabId); pendingHeaders.delete(tabId); mediaSeen.delete(tabId); }
+function clearHeaderStores(tabId) { requestContext.delete(tabId); pendingHeaders.delete(tabId); mediaSeen.delete(tabId); originCookies.delete(tabId); }
 if (typeof setInterval === 'function') setInterval(pruneHeaderStores, 60 * 1000);
 const youtubePlayers=new Map(), youtubeObserved=new Map(), youtubeSabrObserved=new Map(), youtubeSabrSeed=new Map();
 function rememberSabrCapture(tabId,seed){
@@ -119,6 +134,15 @@ function rememberRequest(details) {
     if(['cookie','authorization','user-agent','referer','origin'].includes(name)&&typeof h.value==='string'&&h.value.length<=16384&&!/[\r\n]/.test(h.value))headers[name]=h.value;
   }
   if(!Object.keys(headers).length)return;
+  if(headers.cookie){
+    try {
+      const origin=new URL(details.url).origin;
+      let origins=originCookies.get(details.tabId);
+      if(!origins){origins=new Map();originCookies.set(details.tabId,origins);if(originCookies.size>50)originCookies.delete(originCookies.keys().next().value);}
+      origins.set(origin,{cookie:headers.cookie,at:now()});
+      if(origins.size>50)origins.delete(origins.keys().next().value);
+    } catch {}
+  }
   const entry={headers,at:now()};
   storeHeaderEntry(pendingHeaders,details.tabId,details.url,entry);
   if(isMediaCandidate(details.tabId,details.url))storeHeaderEntry(requestContext,details.tabId,details.url,entry);
@@ -207,7 +231,7 @@ function nativeSend(payload) {
     else browser.runtime.sendNativeMessage(HOST, message).then(result => result?.ok ? resolve(accept(result)) : reject(new Error(friendlyError(result?.error) || 'Desktop rejected download.')), error => reject(new Error(friendlyError(error?.message) || String(error))));
   });
 }
-async function enqueue(item, tabId) {
+async function enqueue(item, tabId, extraHeaders) {
   let sabr;
   if(item.sabrSelection){
     const player=youtubePlayers.get(tabId), selection=item.sabrSelection;
@@ -227,7 +251,12 @@ async function enqueue(item, tabId) {
   if (!url) throw new Error('Only direct HTTP and HTTPS links are supported.');
   if (unsupported(url, item.mime) || item.unsupported) throw new Error(item.reason || 'DASH streams are unsupported.');
   pruneHeaderStores();
-  const requestHeaders=requestContext.get(tabId)?.get(url)?.headers;
+  const captured=requestContext.get(tabId)?.get(url)?.headers;
+  // Direct click interception happens before any request exists, so the
+  // captured-header store has nothing for that URL; the caller may supply
+  // headers it looked up itself (the Cookie header for exactly that URL).
+  // Captured headers from a real request win where both exist.
+  const requestHeaders=(captured||extraHeaders)?{...extraHeaders,...captured}:undefined;
   return nativeSend({action: 'download', url, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: httpUrl(requestHeaders?.referer || item.referer) || undefined,requestHeaders});
 }
 function updateSession(key,change) {
@@ -309,6 +338,45 @@ async function ensureInterceptDefault() {
 }
 ensureInterceptDefault();
 api.runtime.onStartup?.addListener(() => { checkDesktopVersion(); ensureInterceptDefault(); });
+// One definition of the intercept setting, used by the click path and the
+// downloads.onCreated fallback alike: ON unless the user explicitly
+// toggled it off in the popup.
+function interceptEnabledFrom(settings) {
+  return settings?.interceptDownloadsUserSet ? settings.interceptDownloads===true : true;
+}
+async function interceptEnabled() {
+  try { return interceptEnabledFrom(await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet'])); }
+  catch { return true; }
+}
+// Browser downloads the user/extension deliberately let through (intercept
+// setting OFF re-trigger, or the fallback after a failed direct handoff)
+// must not be grabbed again by the onCreated fallback. Short-lived,
+// per tab+URL, memory only.
+const allowedBrowserDownloads=new Map();
+function allowBrowserDownload(tabId, url) {
+  const t=now();
+  for (const [key, expiry] of allowedBrowserDownloads) if (expiry<=t) allowedBrowserDownloads.delete(key);
+  if (allowedBrowserDownloads.size>100) allowedBrowserDownloads.delete(allowedBrowserDownloads.keys().next().value);
+  allowedBrowserDownloads.set(tabId+'\n'+url, t+30000);
+}
+function browserDownloadAllowed(tabId, url) {
+  const key=tabId+'\n'+url, expiry=allowedBrowserDownloads.get(key);
+  if (!expiry) return false;
+  allowedBrowserDownloads.delete(key);
+  return expiry>now();
+}
+// A click is intercepted before any request is made, so there are no
+// captured Cookie headers for the file URL yet. Reuse the cookie the
+// page's own same-origin requests already carried (see originCookies),
+// through the same requestHeaders channel captured headers use. A
+// cross-origin file host the browser has not contacted yet has no
+// captured cookie; those links are normally token-signed. Never
+// logged, never stored.
+function cookieHeaderFor(url, tabId) {
+  pruneHeaderStores();
+  try { return originCookies.get(tabId)?.get(new URL(url).origin)?.cookie; }
+  catch { return undefined; }
+}
 api.runtime.onInstalled.addListener(async () => {
   checkDesktopVersion();
   try {
@@ -387,6 +455,31 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       const tabId=sender.tab?.id ?? message.tabId;
       return enqueue({...message.item, referer: sender.tab?.url || message.item?.referer},tabId);
     }
+    if (message.action === 'allowBrowserDownload' && sender.tab) {
+      const url=httpUrl(message.url);
+      if (url) allowBrowserDownload(sender.tab.id, url);
+      return {ok:true};
+    }
+    if (message.action === 'interceptDownload' && sender.tab) {
+      // IDM-style direct interception: the click was stopped in the page
+      // before the browser created any download. Hand it straight to
+      // the desktop; on any failure answer ok:false so the content
+      // script lets the browser download it instead — never lost.
+      const item=message.item||{}, url=httpUrl(item.url);
+      if (!url || /\.crx(?:[?#]|$)/i.test(url) || sender.tab.incognito || !(await interceptEnabled())) {
+        return {ok:false, fallback:true, error:'Direct interception is off for this download.'};
+      }
+      try {
+        const cookie=cookieHeaderFor(url, sender.tab.id);
+        const result=await sharedHandoff(url,{filename:typeof item.filename==='string'?item.filename.split(/[\\/]/).pop():undefined,referer:httpUrl(item.referer)||sender.tab.url},sender.tab.id,cookie?{cookie}:undefined);
+        await api.action.setBadgeText({tabId:sender.tab.id,text:'OK'}).catch(()=>{});
+        return result;
+      } catch (error) {
+        await api.storage.local.set({lastError:friendlyError(error.message)}).catch(()=>{});
+        await api.action.setBadgeText({tabId:sender.tab.id,text:'!'}).catch(()=>{});
+        return {ok:false, fallback:true, error:friendlyError(error.message)};
+      }
+    }
     if (message.action === 'list' && !sender.tab) {
       checkDesktopVersion();
       await serial;
@@ -421,10 +514,11 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 const pendingHandoffs=new Map();
-function sharedHandoff(url,item){
-  const key=JSON.stringify([item.tabId,item.referrer||'',url,item.filename?.split(/[\\/]/).pop()||'']);
+function sharedHandoff(url,item,tabId,extraHeaders){
+  const filename=item.filename?.split(/[\\/]/).pop() || undefined;
+  const key=JSON.stringify([tabId,item.referer||item.referrer||'',url,filename||'']);
   let pending=pendingHandoffs.get(key);if(pending)return pending;
-  pending=enqueue({url,filename:item.filename?.split(/[\\/]/).pop(),referer:item.referrer},item.tabId).finally(()=>pendingHandoffs.delete(key));
+  pending=enqueue({url,filename,referer:item.referer||item.referrer},tabId,extraHeaders).finally(()=>pendingHandoffs.delete(key));
   pendingHandoffs.set(key,pending);pending.catch(()=>{});return pending;
 }
 api.downloads.onCreated.addListener(async item => {
@@ -434,8 +528,11 @@ api.downloads.onCreated.addListener(async item => {
     const settings = await api.storage.local.get(['interceptDownloads','interceptDownloadsUserSet']);
     // Default ON unless the user explicitly toggled it off in the popup;
     // a legacy auto-written false (no userSet flag) still intercepts.
-    const interceptDownloads = settings.interceptDownloadsUserSet ? settings.interceptDownloads===true : true;
+    const interceptDownloads = interceptEnabledFrom(settings);
     if (!interceptDownloads || !httpUrl(url) || item.state==='complete' || item.state==='interrupted' || item.byExtensionId===api.runtime.id) return;
+    // Deliberately let through by the click interceptor (setting OFF
+    // re-trigger or failed direct handoff): the browser owns this one.
+    if (browserDownloadAllowed(item.tabId, item.url) || browserDownloadAllowed(item.tabId, url)) return;
     // Private-window downloads must stay private: never send their URL or
     // captured headers to the desktop history. Extension packages (.crx)
     // are installs the browser must finish itself.
@@ -451,7 +548,7 @@ api.downloads.onCreated.addListener(async item => {
       const current = await api.downloads.search?.({id:item.id}).catch(() => []) || [];
       if (current[0]?.state==='complete') return;
     }
-    await sharedHandoff(url,item);accepted=true;
+    await sharedHandoff(url,item,item.tabId);accepted=true;
     try { await api.downloads.cancel(item.id); }
     catch { await api.downloads.cancel(item.id); }
   } catch (e) {
