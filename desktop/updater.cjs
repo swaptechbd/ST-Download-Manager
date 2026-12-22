@@ -237,17 +237,19 @@ async function downloadVerifiedInstaller({ exeAsset, sumsAsset, tempDirectory, f
 // renderer renders the three states distinctly (update / up to date /
 // could-not-check, H7). installUpdate() downloads + verifies, then asks
 // before restarting into the installer.
-function createSafeUpdateController({ app, dialog, shell, spawn, getWindow, activeDownloadCount = () => 0, notify = () => {}, fetchImpl = fetch, env = process.env }) {
+function createSafeUpdateController({ app, messageBox: injectedMessageBox, shell, spawn, activeDownloadCount = () => 0, notify = () => {}, fetchImpl = fetch, env = process.env }) {
   let available = null;
   let promptOpen = false;
   let installPromise = null;
   // electron-builder portable runs set these; a portable copy must update
   // to the portable asset, not install the NSIS build and loop forever.
   const isPortable = Boolean(env.PORTABLE_EXECUTABLE_DIR || env.PORTABLE_EXECUTABLE_FILE);
-  const messageBox = options => {
-    const parent = getWindow?.();
-    return parent && !parent.isDestroyed?.() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
-  };
+  // Prompts are drawn by the renderer as themed in-app dialogs; main
+  // injects that implementation (same { response } contract as the
+  // native box). Without one, answer with the safe/cancel choice.
+  const messageBox = typeof injectedMessageBox === 'function'
+    ? injectedMessageBox
+    : async options => ({ response: options?.cancelId ?? ((options?.buttons?.length || 1) - 1) });
   const check = async ({ manual = false } = {}) => {
     const current = currentVersionOf(app);
     if (!app.isPackaged) return { status: 'unavailable', hasUpdate: false, current: `v${current}`, error: 'Update checks run in installed builds.' };

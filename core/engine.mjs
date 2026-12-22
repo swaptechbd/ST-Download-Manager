@@ -5,7 +5,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { validUrl, cleanHeaders, request, probe, transientStatus, retryAfter, watchedChunks } from './http.mjs';
+import { validUrl, cleanHeaders, request, probe, transientStatus, retryAfter, watchedChunks, INACTIVITY_TIMEOUT_MS } from './http.mjs';
 import { parseContentHash, verifyFileHash } from './integrity.mjs';
 import { resolveHls, scopedHeaders } from './hls.mjs';
 import { youtubeUrl, downloadYoutube } from './youtube.mjs';
@@ -52,16 +52,28 @@ const categoryFor = name => Object.entries(CATEGORY).find(([, re]) => re.test(na
 // Marks a transfer failure that another attempt cannot fix, or the wait the server asked for.
 const failure = (message, retryable = false, retryDelay = null, httpStatus = null) =>
   Object.assign(new Error(message), { retryable, retryDelay, httpStatus });
-// M7: only 429/503 WITH a Retry-After the server asked for count as a
-// capacity signal. A 403 is a permanent refusal (bad auth, geo-block,
-// range not supported) -- it must never be mistaken for "too many
-// connections", and a capacity limit is lifted on success or expiry.
-const connectionLimitFailure = error => [429, 503].includes(error?.httpStatus) && Number.isFinite(error?.retryDelay) && error.retryDelay !== null;
+// M7: 429/503 are capacity signals ("too many connections / too fast"),
+// with or without a Retry-After -- many connection-limiting servers omit
+// the header, and treating those rejections as ordinary transient errors
+// made every segment retry in place until one exhausted its attempts and
+// failed the whole download. A 403 is a permanent refusal (bad auth,
+// geo-block, range not supported) -- it must never be mistaken for "too
+// many connections", and a capacity limit is lifted on success or expiry.
+const connectionLimitFailure = error => [429, 503].includes(error?.httpStatus);
+// How long to wait before the capacity retry/restart: the longest
+// Retry-After the server asked for, or a short default pause when it
+// sent none, so its connection slots can clear first.
+const capacityDelay = failures => {
+  const requested = failures.map(r => r.reason.retryDelay).filter(Number.isFinite);
+  return requested.length ? Math.max(...requested) : 500;
+};
 
 export class DownloadEngine extends EventEmitter {
-  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false }) {
+  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null }) {
     super();
     this.allowPrivateHosts = allowPrivateHosts;
+    this.inactivityTimeoutMs = Number.isFinite(inactivityTimeoutMs) && inactivityTimeoutMs > 0 ? inactivityTimeoutMs : INACTIVITY_TIMEOUT_MS;
+    this.socketTimeoutMs = Number.isFinite(socketTimeoutMs) && socketTimeoutMs > 0 ? socketTimeoutMs : null;
     this.dataDirectory = dataDirectory;
     this.statePath = path.join(dataDirectory, 'downloads.json');
     this.partsDirectory = path.join(dataDirectory, 'parts');
@@ -291,6 +303,29 @@ export class DownloadEngine extends EventEmitter {
       }
     }
   }
+  // Chunk stream with the stall watchdog. When the user set a speed
+  // limit it is shared by every connection, so the watchdog's
+  // minimum-rate guard is disabled: a slow per-connection rate is then
+  // the user's own setting, not a stalled server, and must not fail
+  // the download minutes in.
+  watched(response, signal) {
+    return watchedChunks(response, { signal, timeoutMs: this.inactivityTimeoutMs,
+      minRateBytes: this.settings.speedLimitKbps ? 0 : undefined });
+  }
+  // Socket inactivity budget for a transfer request. Without a speed
+  // limit it is the plain 30s stall timeout. With one, reads are paced
+  // by the shared limiter: at a low limit split across many connections
+  // a single connection may legitimately sit idle between chunks for
+  // longer than 30s, and the plain timeout would keep killing and
+  // retrying healthy connections. Scale the budget to the worst pacing
+  // gap (a large chunk's worth of the shared limit), bounded.
+  socketTimeoutFor(parallelism = 1) {
+    if (this.socketTimeoutMs) return this.socketTimeoutMs;
+    const limit = this.settings.speedLimitKbps;
+    if (!limit) return 30000;
+    const gapMs = 2 * 262144 * Math.max(1, parallelism) * 1000 / (limit * 1024);
+    return Math.round(Math.min(600000, Math.max(30000, gapMs)));
+  }
   async throttle(bytes, signal) {
     if (!this.settings.speedLimitKbps) return;
     const wait = Math.max(0, this.rateNext - Date.now());
@@ -435,17 +470,31 @@ export class DownloadEngine extends EventEmitter {
         } else if (restartSingleRange && capacityFailedSegments.size === 1 && transferFailures.length === 1) {
           // M7: a single segment hit the capacity limit while the rest
           // succeeded -- retry just that segment after the requested delay
-          // instead of restarting the whole file as one range.
-          const requestedDelay = Math.max(0, ...transferFailures.map(r => r.reason.retryDelay).filter(Number.isFinite));
+          // instead of restarting the whole file as one range. When the
+          // server sent no Retry-After, a short default pause lets its
+          // connection slots clear before the retry.
+          const requestedDelay = capacityDelay(transferFailures);
           if (requestedDelay) await delay(requestedDelay, undefined, { signal });
           signal.throwIfAborted();
           const i = [...capacityFailedSegments][0];
-          const result = await this.transfer(d, info, d.segments[i], path.join(dir, `${i}.part`), headers, signal, undefined, true);
-          if (result?.fallbackResponse || result?.retryWithoutRange) {
-            await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse ?? null, d.url);
+          try {
+            const result = await this.transfer(d, info, d.segments[i], path.join(dir, `${i}.part`), headers, signal, undefined, true);
+            if (result?.fallbackResponse || result?.retryWithoutRange) {
+              await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse ?? null, d.url);
+            }
+          } catch (error) {
+            // The lone retry hit the capacity limit again: fall back to
+            // the one-connection restart instead of failing a download
+            // that a single range can finish.
+            if (!connectionLimitFailure(error)) throw error;
+            const retryDelay = Number.isFinite(error.retryDelay) ? error.retryDelay : 500;
+            if (retryDelay) await delay(retryDelay, undefined, { signal });
+            signal.throwIfAborted();
+            await this.downloadSingleRanged(d, info, dir, headers, signal);
+            this.originConnectionLimits.set(origin, { limit: 1, expiresAt: Date.now() + Math.max(retryDelay, CONNECTION_LIMIT_TTL_MS) });
           }
         } else if (restartSingleRange) {
-          const requestedDelay = Math.max(0, ...transferFailures.map(r => r.reason.retryDelay).filter(Number.isFinite));
+          const requestedDelay = capacityDelay(transferFailures);
           if (requestedDelay) await delay(requestedDelay, undefined, { signal });
           signal.throwIfAborted();
           await this.downloadSingleRanged(d, info, dir, headers, signal);
@@ -497,7 +546,7 @@ export class DownloadEngine extends EventEmitter {
     }
   }
   async downloadUnranged(d, dir, headers, signal, response, url) {
-    if (!response) response = await request(url, { headers, signal, allowPrivateHosts: this.allowPrivateHosts });
+    if (!response) response = await request(url, { headers, signal, allowPrivateHosts: this.allowPrivateHosts, socketTimeoutMs: this.socketTimeoutFor(1) });
     if (response.statusCode !== 200) {
       const status = response.statusCode;
       response.destroy();
@@ -541,7 +590,7 @@ export class DownloadEngine extends EventEmitter {
       out = await fs.open(file, 'w');
       await this.persist();
       this.changed();
-      for await (const chunk of watchedChunks(response, { signal })) {
+      for await (const chunk of this.watched(response, signal)) {
         signal.throwIfAborted();
         if (expected !== null && received + chunk.length > expected) throw failure('Server sent more bytes than advertised.');
         if (received + chunk.length > MAX_DOWNLOAD_BYTES) throw failure(`Download exceeds the ${MAX_DOWNLOAD_BYTES}-byte download limit.`);
@@ -684,7 +733,7 @@ export class DownloadEngine extends EventEmitter {
           d.downloaded -= segment.downloaded; segment.downloaded = 0;
           const out = await fs.open(temp, 'w'); let response;
           try {
-            response = await request(segment.url, { headers: scopedHeaders(headers, plan.source, segment.url), signal: groupSignal, allowPrivateHosts: this.allowPrivateHosts });
+            response = await request(segment.url, { headers: scopedHeaders(headers, plan.source, segment.url), signal: groupSignal, allowPrivateHosts: this.allowPrivateHosts, socketTimeoutMs: this.socketTimeoutFor(d.connections) });
             if (response.statusCode !== 200) throw new Error(`HLS segment returned HTTP ${response.statusCode}.`);
             const segEncoding = response.headers['content-encoding'];
             if (segEncoding && segEncoding !== 'identity') throw Object.assign(new Error('Server sent a compressed HLS segment; refusing to save it as video.'), { retryable: false });
@@ -693,7 +742,7 @@ export class DownloadEngine extends EventEmitter {
             // it, so a later resume can tell a complete segment from a
             // truncated one. Persisted with the segment (see persist()).
             if (Number.isSafeInteger(expected) && expected >= 0) segment.expected = expected;
-            for await (const chunk of watchedChunks(response, { signal: groupSignal })) { groupSignal.throwIfAborted(); if (d.downloaded + chunk.length > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES}-byte download limit.`), { retryable: false }); await this.throttle(chunk.length, groupSignal); await out.write(chunk); segment.downloaded += chunk.length; d.downloaded += chunk.length; }
+            for await (const chunk of this.watched(response, groupSignal)) { groupSignal.throwIfAborted(); if (d.downloaded + chunk.length > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES}-byte download limit.`), { retryable: false }); await this.throttle(chunk.length, groupSignal); await out.write(chunk); segment.downloaded += chunk.length; d.downloaded += chunk.length; }
             if (Number.isFinite(expected) && expected !== segment.downloaded) throw new Error('Incomplete HLS segment.');
             await out.sync(); await out.close();
             await fs.rename(temp, path.join(dir, `${i}.part`)); segment.done = true;
@@ -702,7 +751,8 @@ export class DownloadEngine extends EventEmitter {
             await out.close();
             // A stall is not transient: retrying would just wait out
             // another full inactivity budget on a dead stream.
-            if (groupSignal.aborted || attempt === 3 || error.retryable === false) throw error;
+            if (groupSignal.aborted) throw groupSignal.reason ?? error;
+            if (attempt === 3 || error.retryable === false) throw error;
             await delay(250 * 2 ** attempt, undefined, { signal: groupSignal });
           } finally { response?.destroy(); }
         }
@@ -877,15 +927,24 @@ export class DownloadEngine extends EventEmitter {
   async transfer(d, info, segment, file, headers, signal, url=d.url, allowUnrangedFallback=false) {
     const expected = segment.end === null ? null : segment.end - segment.start + 1;
     if (expected !== null && segment.downloaded === expected) { await fs.appendFile(file, Buffer.alloc(0)); return; }
-    for (let attempt = 0; attempt < 4; attempt++) {
+    // `attempt` counts failures (four tries, as before). A response that
+    // ends cleanly after making progress -- a server capping each range
+    // response shorter than requested is allowed to do that -- simply
+    // continues with a fresh request for the remainder instead of
+    // consuming a failure attempt; the continuation cap bounds a server
+    // that dribbles a few bytes per request.
+    let attempt = 0, continuations = 0;
+    const maxContinuations = expected === null ? 0 : Math.ceil(expected / 16384) + 16;
+    while (true) {
       signal.throwIfAborted();
+      const before = segment.downloaded;
       try {
         let ranged = info.ranges && info.total !== null;
         if (!ranged && segment.downloaded) { d.downloaded -= segment.downloaded; segment.downloaded = 0; await fs.writeFile(file, Buffer.alloc(0)); }
         const start = segment.start + segment.downloaded;
         const h = { ...headers };
         if (ranged) { h.Range = `bytes=${start}-${segment.end}`; if (info.validator) h['If-Range'] = info.validator; }
-        const response = await request(url, { headers: h, signal, allowPrivateHosts: this.allowPrivateHosts });
+        const response = await request(url, { headers: h, signal, allowPrivateHosts: this.allowPrivateHosts, socketTimeoutMs: this.socketTimeoutFor(d.segments.length) });
         if (allowUnrangedFallback && ranged && response.statusCode === 200) {
           // If-Range can legitimately turn a range request into a full 200 response.
           // Keep this response body and restart as one non-range transfer. Only the
@@ -902,17 +961,18 @@ export class DownloadEngine extends EventEmitter {
             status === 429 || status === 503 ? retryAfter(response.headers['retry-after']) : null, status);
         }
         if (ranged && response.statusCode === 206) {
-          const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers['content-range'] || '');
-          if (!match || Number(match[1]) !== start || Number(match[2]) !== segment.end || Number(match[3]) !== info.total) { response.destroy(); throw failure('Server returned an inconsistent byte range.'); }
+          // The range must start exactly where requested and stay inside
+          // the segment, but it may end early: servers are allowed to
+          // cap a range response, and the loop then requests the rest.
+          // A "*" total is accepted; the segment end still bounds it.
+          const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(response.headers['content-range'] || '');
+          if (!match || Number(match[1]) !== start || Number(match[2]) < start || Number(match[2]) > segment.end ||
+              (match[3] !== '*' && Number(match[3]) !== info.total)) { response.destroy(); throw failure('Server returned an inconsistent byte range.'); }
         }
         if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') { response.destroy(); throw failure('Server ignored identity encoding; refusing to save corrupt ranges.'); }
         const out = await fs.open(file, 'a');
-        /* buffered write */
-        const BUFFER_CAP = 1048576; // 1 MB write buffer for IDM-like sustained speed
-        let memBuffer = [];
-        let memBufferSize = 0;
         try {
-          for await (const chunk of watchedChunks(response, { signal })) {
+          for await (const chunk of this.watched(response, signal)) {
             signal.throwIfAborted();
             if (expected !== null && segment.downloaded + chunk.length > expected) throw new Error('Server sent more bytes than requested.');
             await this.throttle(chunk.length, signal);
@@ -920,22 +980,31 @@ export class DownloadEngine extends EventEmitter {
           }
           await out.sync();
         } finally { await out.close(); response.destroy(); }
-        if (expected !== null && segment.downloaded !== expected) throw new Error('Connection ended before the segment finished.');
-        return;
+        if (expected === null || segment.downloaded === expected) return;
+        if (segment.downloaded > before && continuations < maxContinuations) { continuations++; continue; }
+        throw new Error('Connection ended before the segment finished.');
       } catch (error) {
-        if (signal.aborted || error.retryable === false) throw error;
+        // An abort mid-body surfaces as a plain "aborted" stream error;
+        // normalize it so coordinators can tell sibling aborts apart
+        // from the real failure that caused them.
+        if (signal.aborted) throw signal.reason ?? error;
+        // A stalled segment retries from the bytes already on disk
+        // instead of failing the whole download; other permanent
+        // failures still surface immediately.
+        if (error.retryable === false && !error.stalled) throw error;
         // Never shorten the server's requested cooldown. Long waits release
         // the active job instead of consuming a download slot indefinitely.
         if (error.retryDelay > 60000) throw failure('The server requested a longer cooldown. Retry after ' + Math.ceil(error.retryDelay / 1000) + ' seconds. Partial data has been kept.');
-        // M7: capacity signals (429/503 with Retry-After) are not
-        // retried here when sibling segments are running -- they propagate
-        // to the coordinator, which restarts once as a single connection
-        // (or retries just the one failed segment) after the delay. A lone
-        // segment has no coordinator restart to fall back on, so it keeps
-        // its own delayed retry.
-        if (d.segments.length > 1 && connectionLimitFailure(error)) throw error;
+        // M7: capacity signals (429/503) are not retried here when the
+        // direct-file coordinator is running sibling segments -- they
+        // propagate to it, which restarts once as a single connection
+        // (or retries just the one failed segment) after the delay. A
+        // lone segment (and paired tracks, which have no coordinator
+        // restart) keeps its own delayed retry.
+        if (allowUnrangedFallback && d.segments.length > 1 && connectionLimitFailure(error)) throw error;
         if (attempt === 3) throw error;
         await delay(error.retryDelay ?? 250 * 2 ** attempt, undefined, { signal });
+        attempt++;
       }
     }
   }

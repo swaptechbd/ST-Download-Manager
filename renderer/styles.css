@@ -1083,3 +1083,47 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1
 select option { background: var(--bg-window); color: var(--text-main); }
 .button:disabled, .small-button:disabled { opacity: 0.55; cursor: not-allowed; }
 ::selection { background: #0369a1; color: #ffffff; }
+
+/* --- Themed message / confirm dialog (replaces every native popup) ---
+   Reuses .dialog-title/.dialog-body/.dialog-footer/.button above, so it
+   matches the rest of the software UI in both themes by construction. */
+#message-dialog[open] { width: min(460px, calc(100vw - 32px)) !important; z-index: 3000 !important; }
+.message-dialog-body { flex-direction: row !important; align-items: flex-start; gap: 14px !important; }
+.message-dialog-icon {
+  flex: 0 0 auto; width: 34px; height: 34px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 17px; font-weight: 700; line-height: 1;
+  background: var(--primary); color: var(--bg-window);
+}
+.message-dialog-icon[data-type="error"] { background: var(--danger); color: var(--bg-window); }
+.message-dialog-icon[data-type="warning"] { background: var(--primary); color: var(--bg-window); }
+.message-dialog-icon[data-type="question"] { background: var(--primary); color: var(--bg-window); }
+.message-dialog-text { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding-top: 2px; }
+.message-dialog-message { color: var(--text-main); font-size: 13px; font-weight: 600; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.message-dialog-detail { color: var(--text-secondary); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.message-dialog-footer { height: auto !important; min-height: 54px; flex-wrap: wrap; padding-top: 10px !important; padding-bottom: 10px !important; }
+.message-dialog-footer .button { min-width: 92px; }
+
+/* --- Download row context menu: themed like the rest of the UI --- */
+.download-context-menu {
+  position: fixed; display: none; z-index: 9999; min-width: 190px;
+  background: var(--bg-window); color: var(--text-main);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 4px 0;
+  font-size: 12.5px; user-select: none;
+}
+.download-context-menu .context-menu-item {
+  padding: 6px 14px; cursor: pointer; display: flex; align-items: center;
+  color: var(--text-main); background: var(--bg-window); outline: none;
+}
+.download-context-menu .context-menu-item:hover,
+.download-context-menu .context-menu-item:focus { background: var(--bg-hover); color: var(--text-main); }
+.download-context-menu .context-menu-item[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.download-context-menu .context-menu-item[aria-disabled="true"]:hover { background: var(--bg-window); }
+.download-context-menu .context-menu-separator { height: 1px; background: var(--border-subtle); margin: 4px 0; }
+/* The progress window hides the details dialog's footer/body layout;
+   the message dialog (close choice) must keep its own. */
+body.progress-window #message-dialog .dialog-footer { display: flex !important; }
+body.progress-window #message-dialog .message-dialog-body {
+  flex-direction: row !important; padding: 16px 20px !important; gap: 14px !important;
+}

@@ -16,4 +16,19 @@ api.onCommand = callback => {
   ipcRenderer.on('downloader:command', listener);
   return () => ipcRenderer.removeListener('downloader:command', listener);
 };
+// Themed in-app message dialogs: the main process asks this window to
+// show a dialog (startup errors, close choice, updater prompts) and the
+// chosen button index is sent back. messageDialogReady flushes any
+// messages that were queued before this renderer existed.
+api.onMessageDialog = callback => {
+  const listener = async (_event, payload) => {
+    let response;
+    try { response = await callback(payload?.options || {}); }
+    catch { response = payload?.options?.cancelId ?? 0; }
+    ipcRenderer.send('downloader:message-dialog-result', { id: payload?.id, response });
+  };
+  ipcRenderer.on('downloader:message-dialog', listener);
+  return () => ipcRenderer.removeListener('downloader:message-dialog', listener);
+};
+api.messageDialogReady = () => ipcRenderer.invoke('downloader:message-dialog-ready');
 contextBridge.exposeInMainWorld('downloader', Object.freeze(api));

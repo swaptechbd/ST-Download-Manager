@@ -54,7 +54,7 @@ function makeHarness(factory, overrides = {}) {
     promptPlaylistVideos: async () => overrides.playlistResult ?? null,
     promptVideoQuality: async () => overrides.qualityResult ?? null,
     checkDuplicateDownload: () => overrides.duplicate ?? false,
-    confirm: () => overrides.confirmResult ?? true,
+    confirmDialog: async () => overrides.confirmResult ?? true,
     validateFilename: () => null,
   };
   const handler = factory(

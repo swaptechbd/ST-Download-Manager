@@ -121,6 +121,18 @@ if (process.argv.includes('--native-host')) {
   else {
     app.on('second-instance', (_event, argv) => { if (!argv.includes('--browser-download')) { window?.show(); window?.focus(); } });
     app.whenReady().then(async () => {
+      // Themed in-app message dialogs: every main-process popup is shown
+      // by the renderer (queued until it is ready) instead of a native
+      // OS box. Only the fatal could-not-start error below stays native,
+      // because then no window/renderer may exist to draw anything.
+      const messageDialogs = require('./message-dialog.cjs').createMessageDialogService({
+        ipcMain,
+        getMainWindow: () => window,
+        resolveWindow: event => [window, ...progressWindows.values()]
+          .find(w => w && !w.isDestroyed() && event.senderFrame === w.webContents.mainFrame) || null
+      });
+      const showMessage = (options, targetWindow) => messageDialogs.show(options, targetWindow);
+      const showError = (title, message) => { showMessage({ type: 'error', title, message, buttons: ['OK'], defaultId: 0, cancelId: 0 }).catch(() => {}); };
       const fs = require('node:fs/promises');
       const history = path.join(sharedDataDirectory, 'downloads.json');
       try {
@@ -132,8 +144,8 @@ if (process.argv.includes('--native-host')) {
       } catch (error) { if (!['ENOENT','EEXIST'].includes(error.code)) throw error; }
       let historyRecovery = { recovered: false, reset: false };
       try { historyRecovery = await recoverDownloadHistory(sharedDataDirectory); }
-      catch (error) { dialog.showErrorBox('Download history could not be read', error.message); }
-      if (historyRecovery.reset) dialog.showErrorBox('Download history was damaged', 'The saved download list was damaged and could not be repaired, so it was quarantined and the app started with an empty list. Your downloaded files were not touched.');
+      catch (error) { showError('Download history could not be read', error.message); }
+      if (historyRecovery.reset) showError('Download history was damaged', 'The saved download list was damaged and could not be repaired, so it was quarantined and the app started with an empty list. Your downloaded files were not touched.');
       const { DownloadEngine } = await import('../core/engine.mjs');
       const { startBridge } = await import('../core/bridge.mjs');
       engine = await new DownloadEngine({ dataDirectory: app.getPath('userData'), downloadDirectory: app.getPath('downloads') }).init();
@@ -146,7 +158,7 @@ if (process.argv.includes('--native-host')) {
         await handlers.openProgress({ id: ids[0] });
         return ids;
       } }); }
-      catch (error) { dialog.showErrorBox('Browser connection unavailable', error.message); }
+      catch (error) { showError('Browser connection unavailable', error.message); }
       const root = path.join(__dirname, '..');
       const appIconPath = path.join(root, 'assets', 'app-icon.png');
       let integrationRoot = app.isPackaged ? path.join(sharedDataDirectory, 'BrowserIntegration') : root;
@@ -184,7 +196,7 @@ if (process.argv.includes('--native-host')) {
       });
       if (!integrationSetup.ok) {
         integrationError = integrationSetup.error; connectionError = integrationError;
-        dialog.showMessageBox({ type: 'warning', title: 'Browser integration unavailable', message: 'ST Download Manager started, but browser integration could not be set up.', detail: `${integrationError}\n\nDownloads in the app still work. You can retry from Browser Integration.` }).catch(() => {});
+        showMessage({ type: 'warning', title: 'Browser integration unavailable', message: 'ST Download Manager started, but browser integration could not be set up.', detail: `${integrationError}\n\nDownloads in the app still work. You can retry from Browser Integration.`, buttons: ['OK'], defaultId: 0, cancelId: 0 }).catch(() => {});
       }
       let connectPromise = null;
       const connectBrowsers = () => {
@@ -212,7 +224,7 @@ if (process.argv.includes('--native-host')) {
       // One updater only — the safe hand-rolled controller in
       // desktop/updater.cjs (no electron-updater path exists).
       const { createSafeUpdateController } = require('./updater.cjs');
-      const updateController = createSafeUpdateController({ app, dialog, shell, spawn: require('node:child_process').spawn, getWindow: () => window, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); } });
+      const updateController = createSafeUpdateController({ app, messageBox: options => showMessage(options), shell, spawn: require('node:child_process').spawn, activeDownloadCount: () => engine.downloads.filter(d => ['downloading', 'connecting'].includes(d.status)).length, notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show(); } });
       const { powerSaveBlocker } = require('electron');
       let activeSleepBlockerId = null;
       let preventSleepWanted = false;
@@ -255,7 +267,7 @@ if (process.argv.includes('--native-host')) {
             }
             if(!needsCloseChoice(current))return;
             event.preventDefault();
-            dialog.showMessageBox(progress,{type:'question',title:'Close download window?',message:'This download is not finished.',detail:'Keep downloading in the background, cancel the download, or stay in this window?',buttons:['Keep downloading','Cancel download','Stay'],defaultId:0,cancelId:2,noLink:true}).then(async result=>{
+            showMessage({type:'question',title:'Close download window?',message:'This download is not finished.',detail:'Keep downloading in the background, cancel the download, or stay in this window?',buttons:['Keep downloading','Cancel download','Stay'],defaultId:0,cancelId:2},progress).then(async result=>{
               if(result.response===2)return;
               if(result.response===1)await engine.action(id,'cancel').catch(()=>{});
               progress.__closeApproved=true;
@@ -392,7 +404,7 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
           { label: 'Export', submenu: [{ label: 'To text file…', click: async () => {
             const result = await dialog.showSaveDialog(window, { defaultPath: 'downloads.txt', filters: [{ name: 'URL list', extensions: ['txt'] }] });
             if (result.canceled) return;
-            try { await require('node:fs/promises').writeFile(result.filePath, engine.downloads.map(d => d.url).join('\r\n'), 'utf8'); } catch (e) { dialog.showErrorBox('Could not export downloads', e.message); }
+            try { await require('node:fs/promises').writeFile(result.filePath, engine.downloads.map(d => d.url).join('\r\n'), 'utf8'); } catch (e) { showError('Could not export downloads', e.message); }
           } }] },
           { label: 'Import', submenu: [{ label: 'From text file…', click: async () => {
             const result = await dialog.showOpenDialog(window, { filters: [{ name: 'URL list', extensions: ['txt'] }], properties: ['openFile'] });
@@ -402,8 +414,8 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
               if ((await fs.stat(result.filePaths[0])).size > 2 * 1024 * 1024) throw new Error('URL list must be smaller than 2 MiB.');
               const urls = (await fs.readFile(result.filePaths[0], 'utf8')).split(/\r?\n/).map(u => u.trim()).filter(Boolean);
               await engine.add({ urls, queueOnly: true });
-              await dialog.showMessageBox(window, { message: `Imported ${urls.length} downloads.`, detail: 'The imported downloads are paused. Select Start Queue to begin.' });
-            } catch (e) { dialog.showErrorBox('Could not import downloads', e.message); }
+              await showMessage({ type: 'info', title: 'Import downloads', message: `Imported ${urls.length} downloads.`, detail: 'The imported downloads are paused. Select Start Queue to begin.', buttons: ['OK'], defaultId: 0, cancelId: 0 });
+            } catch (e) { showError('Could not import downloads', e.message); }
           } }] },
           { type: 'separator' }, { label: 'Exit', click: () => app.quit() } ] },
         { label: 'File', submenu: [ { label: 'Download properties…', click: command('details') }, { label: 'Remove selected', accelerator: 'Delete', click: command('remove') }, { label: 'Remove completed downloads', click: command('removeCompleted') } ] },
@@ -462,7 +474,7 @@ ipcMain.handle(`downloader:${name}`, (event, data) => {
       window.on('minimize', dismissBrowserIntegration);
       window.on('close', event => { if (!quitting) { event.preventDefault(); dismissBrowserIntegration(); window.hide(); } });
       app.on('activate', () => window.show());
-    }).catch(error => { dialog.showErrorBox('ST Download Manager could not start', error.stack || error.message); quitting = true; app.quit(); });
+    }).catch(error => { /* Fatal startup failure: no window/renderer may exist to draw the themed dialog, and the app is quitting — this is the only native error box left. */ dialog.showErrorBox('ST Download Manager could not start', error.stack || error.message); quitting = true; app.quit(); });
     app.on('before-quit', event => {
       if (quitting) return;
       event.preventDefault(); quitting = true;

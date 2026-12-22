@@ -3,6 +3,34 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.14] — 2026-12-22
+
+Two changes only: popups match the software UI, and 32-connection
+downloads are truly working on more servers. Everything else unchanged.
+Name unchanged everywhere: **ST Download Manager**, extension
+**ST Download Manager Integration**.
+
+- **Every popup matches the software UI:** duplicate, remove, delete-file
+  and remove-completed confirms, history/browser-integration/import/export
+  messages, the progress-window close choice, updater prompts and the row
+  context menu are now drawn in-app with the app's own theme (dark and
+  light) instead of ordinary native popups. Same texts, same OK/Cancel,
+  Esc and Enter behaviour. Only the operating system's own surfaces stay
+  native: folder/file pickers, tray menu, Windows notifications and the
+  fatal could-not-start error if no window can be created.
+- **32 connections, proven and hardened:** a local range server counting
+  connections server-side confirms 32 simultaneous range transfers with a
+  correct file hash. Fixes for servers where 32 silently dropped to 1 or
+  failed: HEAD without `Accept-Ranges` (range support now verified with a
+  1-byte request), servers capping each range response, connection-limit
+  429/503 without Retry-After, and stalled/dribbling segments (retried
+  from bytes on disk; a low speed limit no longer kills healthy paced
+  connections). The connection count shown is always the real one.
+- **Regression tests:** themed-popup inventory test (no native popup call
+  sites remain outside the fatal-startup exception) and a 17-test
+  server-side concurrency suite; the new tests fail on the old code for
+  the server behaviours fixed above.
+
 ## [0.1.13] — 2026-12-19
 
 Urgent regression fix for 0.1.12. Name unchanged everywhere:

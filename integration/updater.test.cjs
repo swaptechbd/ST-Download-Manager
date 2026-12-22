@@ -123,7 +123,7 @@ test('legacy v0.1.8 updater logic succeeds against the v0.1.10 release naming', 
 test('safe controller: up-to-date check is ok, not an error', async () => {
   const controller = createSafeUpdateController({
     app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => os.tmpdir(), quit() {} },
-    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    messageBox: async () => ({ response: 0 }),
     spawn: () => ({ unref() {} }),
     fetchImpl: async () => ({
       ok: false, status: 302,
@@ -158,8 +158,7 @@ test('safe controller: in-app update downloads, verifies, installs without the b
   const progress = [];
   const controller = createSafeUpdateController({
     app: { isPackaged: true, getVersion: () => '0.1.10', getPath: () => dir, quit: () => { quit = true; } },
-    dialog: { showMessageBox: async () => ({ response: 0 }) },
-    getWindow: () => ({ isDestroyed: () => false }),
+    messageBox: async () => ({ response: 0 }),
     spawn: (file, args, options) => { spawned = { file, args, options }; return { unref() {} }; },
     fetchImpl
   });
@@ -192,8 +191,7 @@ test('safe controller: launch check scheduled, install single-flight, spawn erro
   let quit = false;
   const controller = createSafeUpdateController({
     app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => dir, quit: () => { quit = true; } },
-    dialog: { showMessageBox: async () => ({ response: 0 }) },
-    getWindow: () => ({ isDestroyed: () => false }),
+    messageBox: async () => ({ response: 0 }),
     spawn: () => { const child = new EventEmitter(); child.unref = () => {}; process.nextTick(() => child.emit('error', new Error('blocked'))); return child; },
     fetchImpl, env: {}
   });
@@ -228,8 +226,7 @@ test('safe controller: portable run updates with the portable exe, no NSIS args'
   let spawned = null;
   const controller = createSafeUpdateController({
     app: { isPackaged: true, getVersion: () => '0.1.11', getPath: () => dir, quit() {} },
-    dialog: { showMessageBox: async () => ({ response: 0 }) },
-    getWindow: () => ({ isDestroyed: () => false }),
+    messageBox: async () => ({ response: 0 }),
     spawn: (file, args) => { spawned = { file, args }; return { unref() {} }; },
     fetchImpl, env: { PORTABLE_EXECUTABLE_DIR: 'C:\\Portable' }
   });

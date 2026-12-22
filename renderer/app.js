@@ -1,4 +1,87 @@
 
+// --- Themed message / confirm dialog -------------------------------------
+// One reusable in-app dialog replaces every native popup (the browser's
+// confirm box and the main process's message/error boxes). It reuses the
+// existing dialog markup/classes/theme variables, so it matches the rest
+// of the software UI in dark and light themes. Options mirror the native
+// contract: { type, title, message, detail, buttons, defaultId, cancelId }
+// and the promise resolves to the chosen button index. Esc and the close
+// button resolve to cancelId; Enter activates the focused (default) button.
+let messageDialogChain = Promise.resolve();
+function showMessageDialog(options = {}) {
+  const run = () => new Promise(resolve => {
+    const buttons = Array.isArray(options.buttons) && options.buttons.length ? options.buttons.map(String) : ['OK'];
+    const clampId = (value, fallback) => Number.isInteger(value) && value >= 0 && value < buttons.length ? value : fallback;
+    const defaultId = clampId(options.defaultId, 0);
+    const cancelId = clampId(options.cancelId, buttons.length - 1);
+    const dialog = document.getElementById('message-dialog');
+    if (!dialog) { resolve(cancelId); return; }
+    const previouslyFocused = document.activeElement;
+    const type = ['error', 'warning', 'question', 'info'].includes(options.type) ? options.type : 'info';
+    document.getElementById('message-dialog-title').textContent = options.title || 'ST Download Manager';
+    const icon = document.getElementById('message-dialog-icon');
+    icon.dataset.type = type;
+    icon.textContent = type === 'error' || type === 'warning' ? '!' : type === 'question' ? '?' : 'i';
+    document.getElementById('message-dialog-message').textContent = options.message || '';
+    const detail = document.getElementById('message-dialog-detail');
+    detail.textContent = options.detail || '';
+    detail.hidden = !options.detail;
+    const footer = document.getElementById('message-dialog-footer');
+    footer.replaceChildren();
+    let settled = false;
+    const settle = response => {
+      if (settled) return;
+      settled = true;
+      dialog.removeEventListener('cancel', onCancel);
+      dialog.removeEventListener('keydown', onKeydown);
+      if (dialog.open) dialog.close();
+      if (previouslyFocused && previouslyFocused.isConnected && typeof previouslyFocused.focus === 'function') previouslyFocused.focus();
+      resolve(response);
+    };
+    const onCancel = event => { event.preventDefault(); settle(cancelId); };
+    const onKeydown = event => {
+      if (event.key === 'Enter' && !(event.target instanceof HTMLElement && event.target.closest('button'))) {
+        event.preventDefault();
+        settle(defaultId);
+      }
+    };
+    dialog.addEventListener('cancel', onCancel);
+    dialog.addEventListener('keydown', onKeydown);
+    document.getElementById('message-dialog-close').onclick = () => settle(cancelId);
+    const buttonElements = buttons.map((label, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = index === defaultId ? 'button primary' : 'button';
+      button.textContent = label;
+      button.addEventListener('click', () => settle(index));
+      footer.append(button);
+      return button;
+    });
+    try { dialog.showModal(); } catch { settle(cancelId); return; }
+    buttonElements[defaultId].focus();
+  });
+  // Serialize: a second message waits for the first instead of stacking
+  // or clobbering it (startup errors, updater prompt, close choice).
+  const result = messageDialogChain.then(run, run);
+  messageDialogChain = result.then(() => {}, () => {});
+  return result;
+}
+window.showMessageDialog = showMessageDialog;
+// Async replacement for the native confirm box: OK = true, Cancel/Esc = false.
+window.confirmDialog = async options => {
+  const normalized = typeof options === 'string' ? { message: options } : (options || {});
+  const response = await showMessageDialog({ type: 'question', buttons: ['OK', 'Cancel'], defaultId: 0, cancelId: 1, ...normalized });
+  return response === 0;
+};
+// Main-process popups arrive over IPC and are shown in this window (the
+// main window, or the progress window for its close choice). Register the
+// handler first, then tell the main process this renderer is ready so it
+// can flush any queued startup messages.
+if (window.downloader && typeof window.downloader.onMessageDialog === 'function') {
+  window.downloader.onMessageDialog(options => showMessageDialog(options));
+  window.downloader.messageDialogReady?.();
+}
+
 document.addEventListener('click', (e) => {
   const closeBtn = e.target.closest('[data-close], #st-pl-close, #st-pl-cancel');
   if (closeBtn) {
@@ -16,7 +99,7 @@ function createContextMenu() {
   if (!menu) {
     menu = document.createElement("div");
     menu.id = "idm-context-menu";
-    menu.style.cssText = "position:fixed;display:none;z-index:9999;background:#1e1e1e;color:#fff;border:1px solid #333;border-radius:6px;box-shadow:0 8px 16px rgba(0,0,0,0.5);padding:4px 0;min-width:180px;font-size:13px;user-select:none;";
+    menu.className = "download-context-menu";
     document.body.appendChild(menu);
     document.addEventListener("click", () => { menu.style.display = "none"; });
   }
@@ -37,8 +120,8 @@ function showDownloadContextMenu(x, y, d) {
     { label: "Redownload", action: () => performAction(d, "redownload") },
     { type: "separator" },
     { label: "Delete from list", action: () => performAction(d, "remove") },
-    { label: "Delete completion file", disabled: status !== "completed", action: () => {
-      if (confirm(`Are you sure you want to delete "${d.filename}" from disk?`)) performAction(d, "deleteFile");
+    { label: "Delete completion file", disabled: status !== "completed", action: async () => {
+      if (await window.confirmDialog({ title: "Delete file from disk?", message: `Are you sure you want to delete "${d.filename}" from disk?` })) performAction(d, "deleteFile");
     }},
     { type: "separator" },
     { label: "Properties", action: () => showDetails(d.id) }
@@ -50,7 +133,7 @@ function showDownloadContextMenu(x, y, d) {
     if (item.type === "separator") {
       const sep = document.createElement("div");
       sep.setAttribute('role', 'separator');
-      sep.style.cssText = "height:1px;background:#333;margin:4px 0;";
+      sep.className = "context-menu-separator";
       menu.appendChild(sep);
       return;
     }
@@ -59,14 +142,10 @@ function showDownloadContextMenu(x, y, d) {
     row.tabIndex = item.disabled ? -1 : 0;
     row.setAttribute('aria-disabled', String(Boolean(item.disabled)));
     row.textContent = item.label;
-    row.style.cssText = "padding:6px 14px;cursor:pointer;display:flex;align-items:center;";
-    if (item.disabled) {
-      row.style.opacity = "0.4";
-      row.style.cursor = "default";
-    } else {
+    row.className = "context-menu-item";
+    if (!item.disabled) {
       focusable.push(row);
-      row.addEventListener("mouseenter", () => { row.style.background = "#0078d4"; row.focus(); });
-      row.addEventListener("mouseleave", () => { row.style.background = "transparent"; });
+      row.addEventListener("mouseenter", () => { row.focus(); });
       row.addEventListener("click", () => { menu.style.display = "none"; item.action(); });
       row.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); menu.style.display = "none"; item.action(); }
@@ -762,7 +841,7 @@ function selectDownload(id,{additive=false,toggle=false}={}) { if(!additive)sele
 function rowFor(d) { const status = statusOf(d), percent = percentage(d); const row = element('tr','download-row'); row.dataset.id = d.id; row.dataset.status = status; row.classList.toggle('selected',selectedIds.has(d.id)); row.setAttribute('aria-selected',String(selectedIds.has(d.id))); const nameCell = element('td'); nameCell.title = d.filename || d.url; const name = element('span','file-name'); name.append(element('span','file-type-icon',status === 'completed' ? '✓' : status === 'failed' ? '!' : '↓'),element('span','',d.filename || 'Preparing file…')); nameCell.append(name); const names = {completed:'Complete',downloading:percent === null ? 'Receiving data…' : `${percent.toFixed(2)}%`,connecting:'Connecting…',assembling:'Finalizing…',queued:'Queued',scheduled:'Scheduled',paused:'Stopped',cancelled:'Cancelled',failed:'Error'}; const statusCell = element('td',`row-status ${status}`,names[status] || status); statusCell.title = d.error || names[status] || status; const description = d.description || d.error || d.notice || (d.scheduledAt && status === 'scheduled' ? `Starts ${date(d.scheduledAt)}` : ''); const descriptionCell = element('td','',description); descriptionCell.title = description; row.append(nameCell,element('td','',['queued','scheduled','paused'].includes(status) ? '✓' : ''),element('td','',sizeLabel(d)),statusCell,element('td','',status === 'downloading' ? timeLeft(d) : ''),element('td','',status === 'downloading' ? `${bytes(d.speed)}/sec` : ''),element('td','',date(d.lastTry || d.createdAt)),descriptionCell); row.addEventListener('click',event => {if(suppressRowClick)return;selectDownload(d.id,{additive:event.ctrlKey||event.metaKey,toggle:event.ctrlKey||event.metaKey});}); row.addEventListener('dblclick',() => showDetails(d.id)); row.addEventListener('contextmenu',event => { event.preventDefault(); selectDownload(d.id); showDownloadContextMenu(event.clientX, event.clientY, d); }); return row; }
 function updateControls() { const d = selected(), busy = d && pending.has(d.id); $('#resume-selected').disabled = (!canResume(d) && !d?.needsReview) || busy; $('#stop-selected').disabled = !canPause(d) || busy; $('#remove-selected').disabled = !d || busy; $('#open-selected').disabled = !d || statusOf(d) !== 'completed'; $('#reveal-selected').disabled = !d; $('#details-selected').disabled = !d; $('#pause-all').disabled = !state.downloads.some(canPause); $('#stop-queue').disabled = $('#pause-all').disabled; $('#resume-all').disabled = !state.downloads.some(canResume); $('#remove-completed').disabled = !state.downloads.some(d => statusOf(d) === 'completed'); $('#scheduler-start').disabled = $('#resume-all').disabled; $('#scheduler-stop').disabled = $('#pause-all').disabled; }
 function render() { visibleDownloads = state.downloads.filter(matches).sort((a,b) => { const result = sort === 'total' ? numeric(a.total) - numeric(b.total) : sort === 'createdAt' ? new Date(a.createdAt || 0) - new Date(b.createdAt || 0) : String(a[sort] || '').localeCompare(String(b[sort] || '')); return ascending ? result : -result; }); $('#download-list').replaceChildren(...visibleDownloads.map(rowFor)); $('#empty-state').hidden = visibleDownloads.length > 0; $('#empty-message').textContent = searchTerm ? 'No downloads match your search.' : 'No downloads to display.'; const complete = state.downloads.filter(d => statusOf(d) === 'completed').length; $('#list-count').textContent = `${visibleDownloads.length} ${visibleDownloads.length === 1 ? 'download' : 'downloads'}${state.downloads.length !== visibleDownloads.length ? ` of ${state.downloads.length}` : ''} (${complete} completed)`; $('#status-summary').textContent = `${bytes(state.downloads.reduce((sum,d) => sum + numeric(d.speed),0))}/sec`; updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } if ($('#scheduler-dialog').open) renderScheduler(); }
-async function performAction(d,action) { if (!d || pending.has(d.id)) return; if (action === 'remove' && !window.confirm(`Delete “${d.filename || 'this download'}” from the download list?\n\nThe downloaded file will remain on your PC.`)) return; pending.add(d.id); updateControls(); try { await call('action',{id:d.id,action}); await refresh(); } catch (error) { notify(messageOf(error),true); } finally { pending.delete(d.id); updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } } }
+async function performAction(d,action) { if (!d || pending.has(d.id)) return; if (action === 'remove' && !await window.confirmDialog({ title: 'Delete from list?', message: `Delete “${d.filename || 'this download'}” from the download list?`, detail: 'The downloaded file will remain on your PC.' })) return; pending.add(d.id); updateControls(); try { await call('action',{id:d.id,action}); await refresh(); } catch (error) { notify(messageOf(error),true); } finally { pending.delete(d.id); updateControls(); if ($('#details-dialog').open || progressMode) { if (progressMode && !detailId) detailId = progressMode; renderDetails(); } } }
 async function bulkAction(action) { const downloads = state.downloads.filter(action === 'pause' ? canPause : d => canResume(d) && statusOf(d) !== 'scheduled'); const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:action === 'resume' && ['failed','cancelled'].includes(statusOf(d)) ? 'retry' : action}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(`${failures.length} operation(s) failed: ${messageOf(failures[0].reason)}`,true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
 // L1: "Stop all" is not "pause + cancel": active downloads pause (resumable),
 // downloads that have not started yet (queued/scheduled) are cancelled.
@@ -777,7 +856,7 @@ async function bulkStopAll() {
   if (failures.length) notify(`${failures.length} operation(s) failed: ${messageOf(failures[0].reason)}`, true);
   try { await refresh(); } catch (error) { notify(messageOf(error), true); }
 }
-async function removeCompleted() { const downloads = state.downloads.filter(d => statusOf(d) === 'completed'); if (!downloads.length || !window.confirm(`Delete ${downloads.length} completed download(s) from the list?\n\nThe downloaded files will remain on your PC.`)) return; const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:'remove'}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(messageOf(failures[0].reason),true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
+async function removeCompleted() { const downloads = state.downloads.filter(d => statusOf(d) === 'completed'); if (!downloads.length || !await window.confirmDialog({ title: 'Delete completed downloads?', message: `Delete ${downloads.length} completed download(s) from the list?`, detail: 'The downloaded files will remain on your PC.' })) return; const results = await Promise.allSettled(downloads.map(d => call('action',{id:d.id,action:'remove'}))); const failures = results.filter(r => r.status === 'rejected'); if (failures.length) notify(messageOf(failures[0].reason),true); try { await refresh(); } catch (error) { notify(messageOf(error),true); } }
 function showDialog(id) { const dialog = $(id); if (!dialog.open) dialog.showModal(); }
 function openAdd(text = '',scheduled = '') { pendingReviewId = null; $('#add-error').hidden = true; $('#download-urls').value = text; $('#download-urls').readOnly = false; $('#download-filename').value = ''; $('#download-description').value = ''; $('#download-category').value = ''; rememberInput.checked = false; rememberInput.disabled = true; $('#download-schedule').value = scheduled; $('#add-directory').value = state.settings.defaultDirectory || ''; showDialog('#add-dialog'); $('#download-urls').focus(); }
 $('#add-dialog').addEventListener('close', () => {
@@ -813,7 +892,7 @@ function renderDetails() { const d = state.downloads.find(d => d.id === detailId
     $('#transfer-source').textContent = parsedUrl.origin + parsedUrl.pathname;
   } catch(e) {
     $('#transfer-source').textContent = d.url || '';
-  } $('#transfer-source').title = d.url || ''; const names = {completed:'Complete',downloading:'Receiving data…',connecting:'Connecting…',paused:'Stopped',queued:'Queued',scheduled:'Scheduled',failed:'Error',cancelled:'Cancelled',assembling:'Finalizing…'}; const rows = [['Status',names[status] || status],['File size',sizeLabel(d)],['Downloaded',`${bytes(d.downloaded)}${percent !== null ? ` (${percent.toFixed(2)}%)` : ''}`],['Transfer rate',status === 'downloading' ? `${bytes(d.speed)}/sec` : '0 B/sec'],['Time left',status === 'downloading' ? timeLeft(d) || 'Estimating…' : '—'],['Resume capability',d.resumable === true ? 'Yes' : d.resumable === false ? 'No' : 'Checking…']]; if (numeric(d.duration)) rows.splice(1,0,['Video duration',`${Math.floor(d.duration/60)} min ${Math.floor(d.duration%60)} sec`]); if(d.streamProgress?.total&&status!=='completed')rows.push(['Segments',`${d.streamProgress.completed} / ${d.streamProgress.total}`]); if (d.scheduledAt && status === 'scheduled') rows.push(['Start at',date(d.scheduledAt)]); if (d.notice) rows.push(['Note',d.notice]); content.replaceChildren(); for (const [label,value] of rows) content.append(element('dt','',label),element('dd','',value)); const progress = $('#detail-progress'); if (percent === null && ['downloading','connecting'].includes(status)) progress.removeAttribute('value'); else progress.value = percent || 0; const segments = Array.isArray(d.connectionsProgress) ? d.connectionsProgress : []; const bars = $('#segment-bars'), map = $('#segment-map'); bars.replaceChildren(); map.replaceChildren(); for (let index = 0; index < segments.length; index++) { const segment = segments[index]; const row = element('tr'); const segmentStatus = segment.status === 'complete' || segment.status === 'completed' ? 'Completed.' : segment.status || (status === 'downloading' ? 'Receiving data…' : names[status] || status); row.append(element('td','',String(index + 1)),element('td','',bytes(segment.downloaded)),element('td','',segmentStatus)); bars.append(row); /* অনলি ১টা মেইন বার থাকবে, আলাদা ৩২টা বার রেন্ডার হবে না */ } $('#segment-note').textContent = segments.length ? `${segments.length} connection(s)` : status === 'completed' ? 'Download completed.' : 'Connection progress appears when the transfer starts.'; $('#detail-error').textContent = d.error || ''; $('#detail-error').hidden = !d.error; $('#detail-open').disabled = status !== 'completed'; $('#detail-resume').disabled = !canResume(d) || pending.has(d.id); $('#detail-stop').disabled = !canPause(d) || pending.has(d.id); $('#detail-cancel').disabled = ['completed','cancelled'].includes(status) || pending.has(d.id); $('.transfer-buttons').hidden=status==='completed'; $('#download-complete-actions').hidden=status!=='completed'; $('#details-dialog').classList.toggle('is-complete',status==='completed'); }
+  } $('#transfer-source').title = d.url || ''; const names = {completed:'Complete',downloading:'Receiving data…',connecting:'Connecting…',paused:'Stopped',queued:'Queued',scheduled:'Scheduled',failed:'Error',cancelled:'Cancelled',assembling:'Finalizing…'}; const rows = [['Status',names[status] || status],['File size',sizeLabel(d)],['Downloaded',`${bytes(d.downloaded)}${percent !== null ? ` (${percent.toFixed(2)}%)` : ''}`],['Transfer rate',status === 'downloading' ? `${bytes(d.speed)}/sec` : '0 B/sec'],['Time left',status === 'downloading' ? timeLeft(d) || 'Estimating…' : '—'],['Resume capability',d.resumable === true ? 'Yes' : d.resumable === false ? 'No' : 'Checking…']]; if (numeric(d.duration)) rows.splice(1,0,['Video duration',`${Math.floor(d.duration/60)} min ${Math.floor(d.duration%60)} sec`]); if(d.streamProgress?.total&&status!=='completed')rows.push(['Segments',`${d.streamProgress.completed} / ${d.streamProgress.total}`]); if (d.scheduledAt && status === 'scheduled') rows.push(['Start at',date(d.scheduledAt)]); if (d.notice) rows.push(['Note',d.notice]); content.replaceChildren(); for (const [label,value] of rows) content.append(element('dt','',label),element('dd','',value)); const progress = $('#detail-progress'); if (percent === null && ['downloading','connecting'].includes(status)) progress.removeAttribute('value'); else progress.value = percent || 0; const segments = Array.isArray(d.connectionsProgress) ? d.connectionsProgress : []; const bars = $('#segment-bars'), map = $('#segment-map'); bars.replaceChildren(); map.replaceChildren(); for (let index = 0; index < segments.length; index++) { const segment = segments[index]; const row = element('tr'); const segmentStatus = segment.status === 'complete' || segment.status === 'completed' ? 'Completed.' : segment.status || (status === 'downloading' ? 'Receiving data…' : names[status] || status); row.append(element('td','',String(index + 1)),element('td','',bytes(segment.downloaded)),element('td','',segmentStatus)); bars.append(row); /* অনলি ১টা মেইন বার থাকবে, আলাদা ৩২টা বার রেন্ডার হবে না */ } $('#segment-note').textContent = segments.length ? `${Math.min(d.connections || segments.length, segments.length)} connection(s)` : status === 'completed' ? 'Download completed.' : 'Connection progress appears when the transfer starts.'; $('#detail-error').textContent = d.error || ''; $('#detail-error').hidden = !d.error; $('#detail-open').disabled = status !== 'completed'; $('#detail-resume').disabled = !canResume(d) || pending.has(d.id); $('#detail-stop').disabled = !canPause(d) || pending.has(d.id); $('#detail-cancel').disabled = ['completed','cancelled'].includes(status) || pending.has(d.id); $('.transfer-buttons').hidden=status==='completed'; $('#download-complete-actions').hidden=status!=='completed'; $('#details-dialog').classList.toggle('is-complete',status==='completed'); }
 function setDetailTab(name) { for (const tab of ['status','speed','completion','checksum']) { const active = tab === name; $(`#tab-${tab}`).classList.toggle('active-tab',active); $(`#tab-${tab}`).setAttribute('aria-selected',String(active)); $(`#${tab}-panel`).hidden = !active; } }
 function setView(nextFilter,nextCategory = '') { filter = nextFilter; category = nextCategory; $$('[data-filter],[data-category]').forEach(button => { const active = nextCategory ? button.dataset.category === nextCategory : button.dataset.filter === nextFilter; button.classList.toggle('selected',active); if (active) button.setAttribute('aria-current','page'); else button.removeAttribute('aria-current'); }); render(); }
 function openSettings() { window.loadExtendedSettings?.(); const settings = state.settings; $('#default-directory').value = settings.defaultDirectory || ''; $('#max-concurrent').value = settings.maxConcurrent || 3; $('#connections').value = settings.connections || 8; $('#speed-limit').value = settings.speedLimitKbps || 0; $('#settings-error').hidden = true; showDialog('#settings-dialog'); }
@@ -919,7 +998,7 @@ $('#add-form').addEventListener('submit',async event => {
     if (filename && urls.length !== 1) throw new Error('A custom file name can only be used for a single address.');
     for (const url of urls) {
       if (window.checkDuplicateDownload(url, urls.length === 1 ? filename : '')) {
-        if (!window.confirm(`This download is already in your list:\n${url}\n\nAdd it again anyway?`)) return;
+        if (!await window.confirmDialog({ title: 'Already in your list', message: 'This download is already in your list:', detail: `${url}\n\nAdd it again anyway?` })) return;
         break;
       }
     }

@@ -225,7 +225,15 @@ function scenarios(theme) {
     S('notification toast', [html, body, el('div', { classes: ['notification'], id: 'toast' })]),
     S('theme toggle', [html, body, el('button', { id: 'st-theme-toggle' })]),
     S('setup steps', [html, body, dlg, el('div', { classes: ['dialog-body'] }), el('ol', { classes: ['setup-steps'] }), el('li')]),
-    S('code', [html, body, dlg, el('div', { classes: ['dialog-body'] }), el('code')])
+    S('code', [html, body, dlg, el('div', { classes: ['dialog-body'] }), el('code')]),
+    S('message dialog', [html, body, el('dialog', { id: 'message-dialog', classes: ['message-dialog'], attrs: { open: '' } })]),
+    S('message dialog text', [html, body, el('dialog', { id: 'message-dialog', attrs: { open: '' } }), el('div', { classes: ['dialog-body', 'message-dialog-body'] }), el('div', { classes: ['message-dialog-text'] }), el('p', { classes: ['message-dialog-message'] })]),
+    S('message dialog detail', [html, body, el('dialog', { id: 'message-dialog', attrs: { open: '' } }), el('div', { classes: ['dialog-body', 'message-dialog-body'] }), el('div', { classes: ['message-dialog-text'] }), el('p', { classes: ['message-dialog-detail'] })]),
+    S('message dialog error icon', [html, body, el('dialog', { id: 'message-dialog', attrs: { open: '' } }), el('div', { classes: ['dialog-body', 'message-dialog-body'] }), el('span', { classes: ['message-dialog-icon'], attrs: { 'data-type': 'error' } })]),
+    S('message dialog question icon', [html, body, el('dialog', { id: 'message-dialog', attrs: { open: '' } }), el('div', { classes: ['dialog-body', 'message-dialog-body'] }), el('span', { classes: ['message-dialog-icon'], attrs: { 'data-type': 'question' } })]),
+    S('context menu', [html, body, el('div', { classes: ['download-context-menu'] })]),
+    S('context menu item', [html, body, el('div', { classes: ['download-context-menu'] }), el('div', { classes: ['context-menu-item'] })]),
+    S('context menu item hover', [html, body, el('div', { classes: ['download-context-menu'] }), el('div', { classes: ['context-menu-item'], pseudos: ['hover'] })])
   ];
 }
 
