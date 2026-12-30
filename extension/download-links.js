@@ -75,6 +75,22 @@
     // Extension packages are installs the browser must finish itself.
     if (/\.crx$/i.test(url.pathname)) return null;
 
+    // Google Drive direct-download addresses are file downloads
+    // even though the path carries no extension: the usercontent
+    // endpoint and the uc?export=download form. The Drive viewer
+    // (/file/d/<id>/view) is deliberately not intercepted — clicking
+    // it usually means "open it", and the engine resolves pasted
+    // viewer links itself. Filename comes from Drive's
+    // Content-Disposition on the desktop side.
+    const host = url.hostname.toLowerCase();
+    const driveId = url.searchParams.get('id');
+    if (driveId && /^[\w-]{10,128}$/.test(driveId) &&
+        ((host === 'drive.usercontent.google.com' && url.pathname === '/download') ||
+         ((host === 'drive.google.com' || host === 'docs.google.com') &&
+          url.pathname === '/uc' && url.searchParams.get('export') === 'download'))) {
+      return { url: url.href, filename: undefined };
+    }
+
     const downloadName = anchor.download === null || anchor.download === undefined
       ? null
       : safeFilename(String(anchor.download));

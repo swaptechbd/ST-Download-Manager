@@ -12,6 +12,7 @@ import { youtubeUrl, downloadYoutube } from './youtube.mjs';
 import {streamProgress} from './stream-progress.mjs';
 import {downloadSabr,normalizeSabrSession} from './sabr.mjs';
 import { GofileSession, gofileContentId } from './gofile.mjs';
+import { driveFileId, resolveDriveDownload } from './drive.mjs';
 
 // M6: no single download may claim more than 1 TiB. Anything larger is a
 // corrupt/malicious Content-Length, not a real file for this app.
@@ -81,7 +82,7 @@ const htmlLandingError = filename => failure(
   `The server returned a web page instead of ${filename}. The link may need a sign-in or a fresh download link from the site; open it in the browser and try again.`);
 
 export class DownloadEngine extends EventEmitter {
-  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null, gofileOptions = {} }) {
+  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null, gofileOptions = {}, driveOptions = {} }) {
     super();
     this.allowPrivateHosts = allowPrivateHosts;
     this.inactivityTimeoutMs = Number.isFinite(inactivityTimeoutMs) && inactivityTimeoutMs > 0 ? inactivityTimeoutMs : INACTIVITY_TIMEOUT_MS;
@@ -102,6 +103,7 @@ export class DownloadEngine extends EventEmitter {
     // token is never written into download state, so a Gofile
     // download resumes after a restart by re-authorizing.
     this.gofile = new GofileSession({ allowPrivateHosts, ...gofileOptions });
+    this.driveOptions = driveOptions;
   }
   async init() {
     await fs.mkdir(this.dataDirectory, { recursive: true });
@@ -145,7 +147,11 @@ export class DownloadEngine extends EventEmitter {
           d.status = 'error';
           d.resumable = false;
           d.error = 'This YouTube download cannot resume after a restart: its streaming session was not saved. Re-add it from the browser to download it again.';
-        } else if (d.authHeadersLost) {
+        } else if (d.authHeadersLost &&
+            !gofileContentId(d.url, this.gofile.extraHosts) &&
+            !driveFileId(d.url, this.driveOptions.extraHosts || [])) {
+          // Gofile / Google Drive links re-derive their session and
+          // direct URL from the stored link, so they stay resumable.
           d.status = 'error';
           d.resumable = false;
           d.error = 'This download cannot resume after a restart: its saved sign-in headers were not stored. Re-add it from the browser to download it again.';
@@ -354,7 +360,13 @@ export class DownloadEngine extends EventEmitter {
     // restart must not silently retry the bare URL (403). Fail with the
     // explicit message set by init(); the user re-adds it from the browser.
     if (d.sabrSessionLost) throw new Error('This YouTube download cannot resume after a restart: its streaming session was not saved. Re-add it from the browser to download it again.');
-    if (d.authHeadersLost) throw new Error('This download cannot resume after a restart: its saved sign-in headers were not stored. Re-add it from the browser to download it again.');
+    // Gofile and Google Drive downloads re-derive their session /
+    // direct URL from the stored link, so lost captured headers do
+    // not dead-end them (a private Drive file then fails with the
+    // clear sign-in message from core/drive.mjs).
+    const rederivable = Boolean(gofileContentId(d.url, this.gofile.extraHosts) ||
+      driveFileId(d.url, this.driveOptions.extraHosts || []));
+    if (d.authHeadersLost && !rederivable) throw new Error('This download cannot resume after a restart: its saved sign-in headers were not stored. Re-add it from the browser to download it again.');
     if(d.sabr){await this.runSabr(d,cleanHeaders(d.headers),signal);return;}
     if(youtubeUrl(d.url)) {
       const dir=path.join(this.partsDirectory,d.id);await fs.mkdir(dir,{recursive:true});
@@ -376,21 +388,35 @@ export class DownloadEngine extends EventEmitter {
     // resume re-authorizes from scratch.
     const isGofile = Boolean(gofileContentId(d.url, this.gofile.extraHosts));
     if (isGofile) headers = await this.gofile.authorize(d.url, headers, signal);
+    // Google Drive share/view links are HTML pages; resolve them to
+    // the direct usercontent download (confirm form included) and
+    // use that address for this run's segment requests. d.url keeps
+    // the original Drive link so a resume re-derives a fresh
+    // confirmed URL instead of trusting an expiring uuid.
+    const isDrive = Boolean(driveFileId(d.url, this.driveOptions.extraHosts || []));
+    let effectiveUrl = d.url;
     let info;
-    try {
-      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
-    } catch (error) {
-      if (!isGofile || signal.aborted || !/HTTP (?:401|403)\b/.test(error.message)) throw error;
-      headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
-      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
-    }
-    if (htmlLanding(info.headers['content-type'], d.filename)) {
-      if (!isGofile) throw htmlLandingError(d.filename);
-      // The session was not honoured (expired token, rotated secret):
-      // establish a fresh one and probe exactly once more.
-      headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
-      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
-      if (htmlLanding(info.headers['content-type'], d.filename)) throw htmlLandingError(d.filename);
+    if (isDrive) {
+      const resolved = await resolveDriveDownload(d.url, headers, signal,
+        { allowPrivateHosts: this.allowPrivateHosts, ...this.driveOptions });
+      effectiveUrl = resolved.url;
+      info = resolved.info;
+    } else {
+      try {
+        info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+      } catch (error) {
+        if (!isGofile || signal.aborted || !/HTTP (?:401|403)\b/.test(error.message)) throw error;
+        headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
+        info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+      }
+      if (htmlLanding(info.headers['content-type'], d.filename)) {
+        if (!isGofile) throw htmlLandingError(d.filename);
+        // The session was not honoured (expired token, rotated secret):
+        // establish a fresh one and probe exactly once more.
+        headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
+        info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+        if (htmlLanding(info.headers['content-type'], d.filename)) throw htmlLandingError(d.filename);
+      }
     }
     const mime = String(info.headers['content-type'] || '');
     if (/mpegurl/i.test(mime)) { await this.runHls(d, headers, signal); return; }
@@ -451,7 +477,7 @@ export class DownloadEngine extends EventEmitter {
         const alreadyComplete = expected !== null && segment.downloaded === expected;
         try {
           const result = await this.transfer(d, info, segment, path.join(dir, `${i}.part`), headers,
-            AbortSignal.any([signal, workerControllers[i].signal]), undefined, true);
+            AbortSignal.any([signal, workerControllers[i].signal]), effectiveUrl, true);
           if (result?.fallbackResponse) {
             if (fallbackResponse) result.fallbackResponse.destroy();
             else {
@@ -486,7 +512,7 @@ export class DownloadEngine extends EventEmitter {
         }
       }));
       if (fallbackResponse) {
-        await this.downloadUnranged(d, dir, headers, signal, fallbackResponse, d.url);
+        await this.downloadUnranged(d, dir, headers, signal, fallbackResponse, effectiveUrl);
       } else {
         const transferFailures = outcomes.filter(r => r.status === 'rejected');
         const capacityFailuresOnly = transferFailures.every(r => connectionLimitFailure(r.reason));
@@ -504,7 +530,7 @@ export class DownloadEngine extends EventEmitter {
         const restartSingleRange = hasAdaptiveFailure && capacityFailuresOnly &&
           (nonzeroRangeRejections.size > 0 ? zeroRangeSucceeded : (validRangeSucceeded || allSegmentsFailedCapacity));
         if (retryWithoutRange) {
-          await this.downloadUnranged(d, dir, headers, signal, null, d.url);
+          await this.downloadUnranged(d, dir, headers, signal, null, effectiveUrl);
         } else if (restartSingleRange && capacityFailedSegments.size === 1 && transferFailures.length === 1) {
           // M7: a single segment hit the capacity limit while the rest
           // succeeded -- retry just that segment after the requested delay
@@ -516,9 +542,9 @@ export class DownloadEngine extends EventEmitter {
           signal.throwIfAborted();
           const i = [...capacityFailedSegments][0];
           try {
-            const result = await this.transfer(d, info, d.segments[i], path.join(dir, `${i}.part`), headers, signal, undefined, true);
+            const result = await this.transfer(d, info, d.segments[i], path.join(dir, `${i}.part`), headers, signal, effectiveUrl, true);
             if (result?.fallbackResponse || result?.retryWithoutRange) {
-              await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse ?? null, d.url);
+              await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse ?? null, effectiveUrl);
             }
           } catch (error) {
             // The lone retry hit the capacity limit again: fall back to
@@ -528,18 +554,18 @@ export class DownloadEngine extends EventEmitter {
             const retryDelay = Number.isFinite(error.retryDelay) ? error.retryDelay : 500;
             if (retryDelay) await delay(retryDelay, undefined, { signal });
             signal.throwIfAborted();
-            await this.downloadSingleRanged(d, info, dir, headers, signal);
+            await this.downloadSingleRanged(d, info, dir, headers, signal, effectiveUrl);
             this.originConnectionLimits.set(origin, { limit: 1, expiresAt: Date.now() + Math.max(retryDelay, CONNECTION_LIMIT_TTL_MS) });
           }
         } else if (restartSingleRange) {
           const requestedDelay = capacityDelay(transferFailures);
           if (requestedDelay) await delay(requestedDelay, undefined, { signal });
           signal.throwIfAborted();
-          await this.downloadSingleRanged(d, info, dir, headers, signal);
+          await this.downloadSingleRanged(d, info, dir, headers, signal, effectiveUrl);
           // M7: the one-connection limit is time-boxed, not permanent.
           this.originConnectionLimits.set(origin, { limit: 1, expiresAt: Date.now() + Math.max(requestedDelay, CONNECTION_LIMIT_TTL_MS) });
         } else if (nonzeroRangeRejections.size > 0) {
-          await this.downloadUnranged(d, dir, headers, signal, null, d.url);
+          await this.downloadUnranged(d, dir, headers, signal, null, effectiveUrl);
         } else {
           const transferFailure = transferFailures.find(r => r.reason.name !== 'AbortError') || transferFailures[0];
           if (transferFailure) throw transferFailure.reason;
@@ -568,7 +594,7 @@ export class DownloadEngine extends EventEmitter {
       throw error;
     }
   }
-  async downloadSingleRanged(d, info, dir, headers, signal) {
+  async downloadSingleRanged(d, info, dir, headers, signal, url = d.url) {
     signal.throwIfAborted();
     await fs.rm(dir, { recursive: true, force: true });
     await fs.mkdir(dir, { recursive: true });
@@ -578,9 +604,9 @@ export class DownloadEngine extends EventEmitter {
     d.connections = 1;
     await this.persist();
     this.changed();
-    const result = await this.transfer(d, info, segment, path.join(dir, '0.part'), headers, signal, undefined, true);
+    const result = await this.transfer(d, info, segment, path.join(dir, '0.part'), headers, signal, url, true);
     if (result?.fallbackResponse || result?.retryWithoutRange) {
-      await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse, d.url);
+      await this.downloadUnranged(d, dir, headers, signal, result.fallbackResponse, url);
     }
   }
   async downloadUnranged(d, dir, headers, signal, response, url) {

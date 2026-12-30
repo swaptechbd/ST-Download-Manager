@@ -55,3 +55,16 @@ test('normal navigation and non-download schemes are never hijacked', () => {
   assert.equal(classifyDownloadLink(null), null);
   assert.equal(classifyDownloadLink({}), null);
 });
+
+test('google drive direct-download links are intercepted, viewer links are not', () => {
+  const id = '1dfvZFyZ3W8-2tUkSH4Vuak2erJEta2RE';
+  assert.deepEqual(
+    link(`https://drive.usercontent.google.com/download?id=${id}&export=download&authuser=0`),
+    { url: `https://drive.usercontent.google.com/download?id=${id}&export=download&authuser=0`, filename: undefined });
+  assert.ok(link(`https://drive.google.com/uc?id=${id}&export=download`));
+  assert.ok(link(`https://docs.google.com/uc?id=${id}&export=download`));
+  // The viewer page is navigation ("open it"), never hijacked.
+  assert.equal(link(`https://drive.google.com/file/d/${id}/view?usp=drivesdk`), null);
+  assert.equal(link('https://drive.usercontent.google.com/download?id=short'), null);
+  assert.equal(link(`https://drive.usercontent.google.com.evil.example/download?id=${id}`), null);
+});

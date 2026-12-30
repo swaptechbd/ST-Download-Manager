@@ -3,7 +3,7 @@ if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js')
 const api = globalThis.browser || chrome;
 // H14: every native message carries the extension version so the desktop can
 // reject a mismatched pairing instead of silently mishandling new fields.
-const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.16';
+const EXTENSION_VERSION = api.runtime.getManifest?.().version || '0.1.17';
 // M22: one friendly desktop-missing message everywhere (popup, context menu,
 // in-page menu) instead of the raw "native messaging host not found" error.
 const DESKTOP_NOT_FOUND = 'ST Download Manager desktop app was not found. Open ST Download Manager → Browser Integration → Refresh browsers, then reload this extension and the page.';
@@ -540,6 +540,16 @@ api.downloads.onCreated.addListener(async item => {
     // This URL is now known to be downloadable, so its captured headers may
     // be retained for the handoff (H12).
     promoteHeaders(item.tabId, url);
+    // Redirects (Google Drive's usercontent endpoint above all)
+    // make finalUrl differ from the requested URL, and the captured
+    // sign-in cookie lives under the requested one. Promote and
+    // forward those headers too, or the desktop receives a Drive
+    // link it cannot open.
+    if (item.url && item.url !== url) promoteHeaders(item.tabId, item.url);
+    const originalHeaders = item.url && item.url !== url
+      ? (requestContext.get(item.tabId)?.get(item.url)?.headers ||
+         pendingHeaders.get(item.tabId)?.get(item.url)?.headers)
+      : undefined;
     // IDM's observed ownership model: pause during handoff, resume on failure.
     try { await api.downloads.pause(item.id); paused=true; }
     catch {
@@ -548,7 +558,7 @@ api.downloads.onCreated.addListener(async item => {
       const current = await api.downloads.search?.({id:item.id}).catch(() => []) || [];
       if (current[0]?.state==='complete') return;
     }
-    await sharedHandoff(url,item,item.tabId);accepted=true;
+    await sharedHandoff(url,item,item.tabId,originalHeaders);accepted=true;
     try { await api.downloads.cancel(item.id); }
     catch { await api.downloads.cancel(item.id); }
   } catch (e) {

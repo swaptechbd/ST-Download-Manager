@@ -3,6 +3,31 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.17] — 2026-12-30
+
+Google Drive links download properly. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **Google Drive links work:** a `drive.google.com/file/d/…/view`
+  share link, an `open?id=` / `uc?id=` link, or a
+  `drive.usercontent.google.com/download` link now resolves to the
+  real file instead of the HTML viewer page. The engine follows
+  Drive's virus-scan confirm form (confirm + uuid) for large files,
+  takes the real filename from Content-Disposition, and downloads
+  over byte ranges with the usual connections. Pasted links and
+  browser-captured downloads both work; a captured sign-in cookie
+  is forwarded even when Drive redirects to a different host, so
+  private files the user can open in the browser download too.
+- **Clear Drive errors:** a private file without access, a
+  quota-exceeded file, and a deleted file now fail with the real
+  reason instead of saving an HTML page as the file.
+- **Resume re-derives:** the stored download keeps the original
+  Drive link, so resuming after a restart mints a fresh confirmed
+  URL instead of depending on an expiring token.
+- Everything else is unchanged: Gofile links, themed popups, true
+  32-connection downloads, IDM-style direct interception, in-app
+  auto update.
+
 ## [0.1.16] — 2026-12-30
 
 Gofile links download properly. Name unchanged everywhere:

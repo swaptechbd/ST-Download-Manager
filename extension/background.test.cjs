@@ -357,3 +357,13 @@ test('cancel failure after desktop acceptance resumes instead of stranding pause
   assert.deepEqual(h.downloadCalls,[['pause',61],['cancel',61],['cancel',61],['resume',61]]);
   assert.equal(h.download(61).state,'in_progress');
 });
+test('drive download forwards captured sign-in headers when finalUrl differs',async()=>{
+ const h=harness();
+ const requested='https://drive.usercontent.google.com/download?id=1dfvZFyZ3W8-2tUkSH4Vuak2erJEta2RE&export=download&authuser=0';
+ h.events.requestHeaders({tabId:21,url:requested,requestHeaders:[{name:'Cookie',value:'session=drive-ok'},{name:'Referer',value:'https://drive.google.com/'}]});
+ const item=h.createDownload({id:21,tabId:21,url:requested,finalUrl:'https://doc-0g-7s-docs.googleusercontent.com/docs/securesc/token/download',filename:'C:\\Downloads\\RexPlayer-Setup.7z.001',referrer:'https://drive.google.com/'});
+ await h.events.download(item);
+ assert.equal(h.nativeRequests.length,1);
+ assert.equal(h.nativeRequests[0].requestHeaders.cookie,'session=drive-ok');
+ assert.deepEqual(h.downloadCalls,[['pause',21],['cancel',21]]);
+});
