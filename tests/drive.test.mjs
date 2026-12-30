@@ -139,7 +139,7 @@ async function driveFixture(t) {
     await engine.close().catch(() => {});
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }).catch(() => {});
   });
   return { engine, makeEngine, data, stats, root, port };
 }
@@ -254,7 +254,7 @@ test('sign-in HTML is never saved under an extensionless name', async t => {
     await engine.close().catch(() => {});
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }).catch(() => {});
   });
   await engine.add({ url: `http://127.0.0.1:${server.address().port}/download?id=whatever` });
   const d = engine.downloads[0];
@@ -284,7 +284,7 @@ test('a genuine HTML file download still works', async t => {
     await engine.close().catch(() => {});
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }).catch(() => {});
   });
   await engine.add({ url: `http://127.0.0.1:${server.address().port}/get?id=1` });
   const d = engine.downloads[0];
