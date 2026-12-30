@@ -155,7 +155,7 @@ export function cleanHeaders(input = {}) {
   return headers;
 }
 
-export async function request(url, { method = 'GET', headers = {}, signal, redirects = 0, allowPrivateHosts = false, socketTimeoutMs = 30000 } = {}) {
+export async function request(url, { method = 'GET', headers = {}, body, signal, redirects = 0, allowPrivateHosts = false, socketTimeoutMs = 30000 } = {}) {
   const resolved = await resolvePublicUrl(url, { allowPrivateHosts, signal });
   url = resolved.href;
   if (redirects > 10) throw new Error('Too many redirects.');
@@ -168,6 +168,9 @@ export async function request(url, { method = 'GET', headers = {}, signal, redir
     if (options?.all) callback(null, list);
     else callback(null, list[0].address, list[0].family);
   } : undefined;
+  if (body !== undefined && !Object.keys(headers).some(key => key.toLowerCase() === 'content-length')) {
+    headers = { ...headers, 'content-length': Buffer.byteLength(body) };
+  }
   const response = await new Promise((resolve, reject) => {
     const req = (url.startsWith('https:') ? https : http).request(url, { method, headers, signal, lookup, servername: new URL(url).hostname }, resolve);
     req.on('error', reject);
@@ -176,7 +179,7 @@ export async function request(url, { method = 'GET', headers = {}, signal, redir
     // mid-transfer. Callers pacing reads with a speed limit pass a
     // longer budget (see DownloadEngine.socketTimeoutFor).
     if (socketTimeoutMs > 0) req.setTimeout(socketTimeoutMs, () => req.destroy(new Error('Connection timed out.')));
-    req.end();
+    req.end(body);
   });
   if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
     response.resume();
@@ -190,8 +193,12 @@ export async function request(url, { method = 'GET', headers = {}, signal, redir
       // disclose the originating page to a different origin during redirects.
       delete forwarded.referer;
     }
-    // The redirect target is re-validated (SSRF) by the recursive call.
-    return request(target, { method, headers: forwarded, signal, redirects: redirects + 1, allowPrivateHosts, socketTimeoutMs });
+    // 303 (and 301/302 for POST) convert to a bodyless GET; other
+    // redirects keep method and body. The redirect target is
+    // re-validated (SSRF) by the recursive call.
+    const toGet = response.statusCode === 303 || ([301, 302].includes(response.statusCode) && method === 'POST');
+    if (toGet) { delete forwarded['content-length']; delete forwarded['content-type']; }
+    return request(target, { method: toGet ? 'GET' : method, headers: forwarded, body: toGet ? undefined : body, signal, redirects: redirects + 1, allowPrivateHosts, socketTimeoutMs });
   }
   response.finalUrl = url;
   return response;

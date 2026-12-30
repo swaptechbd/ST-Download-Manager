@@ -3,6 +3,26 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.16] — 2026-12-30
+
+Gofile links download properly. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **Gofile storage links work:** a `store-*.gofile.io/download/web/…`
+  link no longer lands on Gofile's HTML page. The engine establishes
+  the same guest session the browser download page uses (guest account
+  token, website token, contents authorization) and then downloads
+  the real file over byte ranges — for click-intercepted and manually
+  pasted links alike. The token lives in memory only, is never saved
+  or shown, and a resumed download re-authorizes by itself. A stale
+  session is refreshed once automatically.
+- **No fake completions:** when a server answers an HTML web page
+  instead of the expected binary file, the download now fails with a
+  clear message instead of saving the page under the file's name and
+  reporting success.
+- Everything else is unchanged: themed popups, true 32-connection
+  downloads, IDM-style direct interception, in-app auto update.
+
 ## [0.1.15] — 2026-12-22
 
 IDM-style direct interception. Name unchanged everywhere:

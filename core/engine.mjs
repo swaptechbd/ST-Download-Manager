@@ -11,6 +11,7 @@ import { resolveHls, scopedHeaders } from './hls.mjs';
 import { youtubeUrl, downloadYoutube } from './youtube.mjs';
 import {streamProgress} from './stream-progress.mjs';
 import {downloadSabr,normalizeSabrSession} from './sabr.mjs';
+import { GofileSession, gofileContentId } from './gofile.mjs';
 
 // M6: no single download may claim more than 1 TiB. Anything larger is a
 // corrupt/malicious Content-Length, not a real file for this app.
@@ -67,9 +68,20 @@ const capacityDelay = failures => {
   const requested = failures.map(r => r.reason.retryDelay).filter(Number.isFinite);
   return requested.length ? Math.max(...requested) : 500;
 };
+// A file-host link that needs a session the engine does not have (the
+// Gofile case) redirects to an HTML landing page. Saving that page
+// under the file's name and calling it complete is a fake success:
+// when the expected name is a binary/document type but the server
+// answers HTML, the download must fail clearly instead. A genuine
+// .html download is unaffected.
+const BINARY_NAME = /\.(?:exe|msi|msix|apk|dmg|deb|rpm|iso|img|bin|zip|7z|rar|tar|gz|bz2|xz|mp4|mkv|avi|mov|webm|m4v|mp3|m4a|aac|flac|ogg|wav|pdf|docx?|xlsx?|pptx?|epub)$/i;
+const htmlLanding = (contentType, filename) =>
+  /(?:text\/html|application\/xhtml)/i.test(String(contentType || '')) && BINARY_NAME.test(String(filename || ''));
+const htmlLandingError = filename => failure(
+  `The server returned a web page instead of ${filename}. The link may need a sign-in or a fresh download link from the site; open it in the browser and try again.`);
 
 export class DownloadEngine extends EventEmitter {
-  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null }) {
+  constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null, gofileOptions = {} }) {
     super();
     this.allowPrivateHosts = allowPrivateHosts;
     this.inactivityTimeoutMs = Number.isFinite(inactivityTimeoutMs) && inactivityTimeoutMs > 0 ? inactivityTimeoutMs : INACTIVITY_TIMEOUT_MS;
@@ -86,6 +98,10 @@ export class DownloadEngine extends EventEmitter {
     this.rateTail = Promise.resolve();
     this.rateNext = 0;
     this.originConnectionLimits = new Map();
+    // Memory-only Gofile guest session (see core/gofile.mjs). The
+    // token is never written into download state, so a Gofile
+    // download resumes after a restart by re-authorizing.
+    this.gofile = new GofileSession({ allowPrivateHosts, ...gofileOptions });
   }
   async init() {
     await fs.mkdir(this.dataDirectory, { recursive: true });
@@ -350,10 +366,32 @@ export class DownloadEngine extends EventEmitter {
       d.segments=[{start:0,end:result.size-1,downloaded:result.size,done:true}];
       await this.assemble(d,dir,signal,[result.output],true);return;
     }
-    const headers = cleanHeaders(d.headers);
+    let headers = cleanHeaders(d.headers);
     if (/\.m3u8(?:[?#]|$)/i.test(d.url)) { await this.runHls(d, headers, signal); return; }
     if(d.audioUrl){await this.runPairedTracks(d,headers,signal);return;}
-    const info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+    // Gofile storage links redirect to an HTML landing page until a
+    // guest session has authorized the content (core/gofile.mjs).
+    // The authorized cookie lives only in this local headers object:
+    // d.headers is untouched, so nothing secret is persisted and a
+    // resume re-authorizes from scratch.
+    const isGofile = Boolean(gofileContentId(d.url, this.gofile.extraHosts));
+    if (isGofile) headers = await this.gofile.authorize(d.url, headers, signal);
+    let info;
+    try {
+      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+    } catch (error) {
+      if (!isGofile || signal.aborted || !/HTTP (?:401|403)\b/.test(error.message)) throw error;
+      headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
+      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+    }
+    if (htmlLanding(info.headers['content-type'], d.filename)) {
+      if (!isGofile) throw htmlLandingError(d.filename);
+      // The session was not honoured (expired token, rotated secret):
+      // establish a fresh one and probe exactly once more.
+      headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
+      info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
+      if (htmlLanding(info.headers['content-type'], d.filename)) throw htmlLandingError(d.filename);
+    }
     const mime = String(info.headers['content-type'] || '');
     if (/mpegurl/i.test(mime)) { await this.runHls(d, headers, signal); return; }
     if (/dash\+xml/i.test(mime)) throw new Error('DASH streams need a muxing engine, which is not included yet.');
@@ -551,6 +589,13 @@ export class DownloadEngine extends EventEmitter {
       const status = response.statusCode;
       response.destroy();
       throw failure(`Server returned HTTP ${status} when retrying without byte ranges.`);
+    }
+    // A range request answered with a full HTML page is a landing
+    // page (session lost mid-download), not the file: never save it
+    // under the file's name. Retrying re-authorizes from scratch.
+    if (htmlLanding(response.headers['content-type'], d.filename)) {
+      response.destroy();
+      throw htmlLandingError(d.filename);
     }
     const encoding = response.headers['content-encoding'];
     if (encoding && encoding !== 'identity') {
