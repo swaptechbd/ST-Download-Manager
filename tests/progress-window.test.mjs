@@ -32,3 +32,17 @@ test('background show never restores, raises or focuses the window',()=>{
   windows.showProgress(window,{focus:false});
   assert.deepEqual(calls,[]);
 });
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+test('hide details really hides the connections box in the progress window', async () => {
+  // body.progress-window #connection-details { display:flex !important }
+  // outranks the global [hidden] rule on specificity, so the box used
+  // to stay in layout and peek at the bottom of the shrunken window.
+  const css = await fs.readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'renderer', 'styles.css'), 'utf8');
+  const flexRule = css.indexOf('body.progress-window #connection-details {');
+  const hiddenRule = css.indexOf('body #connection-details[hidden]');
+  assert.ok(flexRule >= 0, 'progress connections flex rule exists');
+  assert.ok(hiddenRule > flexRule, 'hidden rule must come after the flex rule so it wins the cascade');
+  assert.match(css.slice(hiddenRule, hiddenRule + 200), /display:\s*none\s*!important/);
+});

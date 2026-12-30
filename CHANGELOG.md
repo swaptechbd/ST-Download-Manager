@@ -3,6 +3,19 @@
 All notable changes to ST Download Manager are documented here.
 Version numbers follow `package.json` (the single source of truth).
 
+## [0.1.18] — 2026-12-30
+
+Progress window details toggle fixed. Name unchanged everywhere:
+**ST Download Manager**, extension **ST Download Manager Integration**.
+
+- **Hide details really hides:** clicking "Hide details" in the
+  progress window now removes the connections box completely.
+  It used to stay in the layout and peek at the bottom of the
+  shrunken window, reachable by scrolling, because the flex rule
+  outranked the hidden rule. Show details brings it back fully.
+- Everything else is unchanged, including the Google Drive and
+  Gofile fixes from v0.1.17/v0.1.16.
+
 ## [0.1.17] — 2026-12-30
 
 Google Drive links download properly. Name unchanged everywhere:

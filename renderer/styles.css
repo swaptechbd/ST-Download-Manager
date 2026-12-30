@@ -707,6 +707,17 @@ body.progress-window #connection-details {
   flex-direction: column !important;
 }
 
+/* Hide details must really hide it: the flex rule above outranks
+   the global [hidden] rule on specificity, so the connections box
+   stayed in layout (min-height 110px) and peeked at the bottom of
+   the shrunken window, reachable by scrolling. Equal-or-higher
+   specificity + later order makes hidden win in both the progress
+   window and the main-window details dialog. */
+body #connection-details[hidden],
+#connection-details[hidden] {
+  display: none !important;
+}
+
 body.progress-window .connections-scroll {
   flex: 1 !important;
   height: 100% !important;
