@@ -30,13 +30,17 @@ async function until(check, timeout = 10000) {
 
 async function tempRoot(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'st-dm-core-fix-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Windows CI intermittently failed cleanup with ENOTEMPTY (a
+  // just-closed handle or the engine's final persist recreating a
+  // file mid-delete) and then hung the whole test file. Retry the
+  // delete; a leftover temp dir must not fail or hang the suite.
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }).catch(() => {}));
   return root;
 }
 
 function localEngine(root, t, tickMs = 30) {
   return new DownloadEngine({ dataDirectory: path.join(root, 'state'), downloadDirectory: path.join(root, 'downloads'), tickMs, allowPrivateHosts: true }).init()
-    .then(engine => { t.after(() => engine.close()); return engine; });
+    .then(engine => { t.after(() => engine.close().catch(() => {})); return engine; });
 }
 
 // --- C5 ------------------------------------------------------------------
@@ -63,7 +67,7 @@ test('C6: a truncated HLS segment is re-downloaded instead of trusted', async t 
     res.end(pieces[index]);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  t.after(async () => { server.closeAllConnections(); await Promise.race([new Promise(resolve => server.close(resolve)), delay(5000)]); });
   const engine = await localEngine(root, t, 20);
   await engine.updateSettings({ connections: 2 });
   const [id] = await engine.add({ url: `http://127.0.0.1:${server.address().port}/master.m3u8` });
@@ -159,7 +163,7 @@ test('H1: requests to private hosts are blocked unless explicitly allowed', asyn
 
   const server = http.createServer((req, res) => { res.writeHead(200, { 'content-length': '2' }); res.end('ok'); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  t.after(async () => { server.closeAllConnections(); await Promise.race([new Promise(resolve => server.close(resolve)), delay(5000)]); });
   const url = `http://127.0.0.1:${server.address().port}/file`;
   await assert.rejects(request(url, { signal: AbortSignal.timeout(5000) }), /private or loopback/);
   const response = await request(url, { signal: AbortSignal.timeout(5000), allowPrivateHosts: true });
@@ -318,7 +322,7 @@ test('M6: an absurd Content-Length is refused before any byte is written', async
     res.end();
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  t.after(async () => { server.closeAllConnections(); await Promise.race([new Promise(resolve => server.close(resolve)), delay(5000)]); });
   const engine = await localEngine(root, t);
   await engine.add({ url: `http://127.0.0.1:${server.address().port}/huge.bin` });
   const d = engine.downloads[0];

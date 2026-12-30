@@ -69,17 +69,25 @@ const capacityDelay = failures => {
   const requested = failures.map(r => r.reason.retryDelay).filter(Number.isFinite);
   return requested.length ? Math.max(...requested) : 500;
 };
-// A file-host link that needs a session the engine does not have (the
-// Gofile case) redirects to an HTML landing page. Saving that page
-// under the file's name and calling it complete is a fake success:
-// when the expected name is a binary/document type but the server
-// answers HTML, the download must fail clearly instead. A genuine
-// .html download is unaffected.
-const BINARY_NAME = /\.(?:exe|msi|msix|apk|dmg|deb|rpm|iso|img|bin|zip|7z|rar|tar|gz|bz2|xz|mp4|mkv|avi|mov|webm|m4v|mp3|m4a|aac|flac|ogg|wav|pdf|docx?|xlsx?|pptx?|epub)$/i;
+// A file-host link that needs a session the engine does not have
+// (the Gofile case, a private Google Drive file) redirects to an
+// HTML landing or sign-in page. Saving that page under the file's
+// name and calling it complete is a fake success -- it happened
+// with extensionless names too (Google's sign-in page saved as
+// "identifier", "identifier.htm", "identifier.bin"), so the guard
+// covers every expected name that is not itself an HTML file.
+// Only a genuine .html/.htm download is unaffected.
 const htmlLanding = (contentType, filename) =>
-  /(?:text\/html|application\/xhtml)/i.test(String(contentType || '')) && BINARY_NAME.test(String(filename || ''));
+  /(?:text\/html|application\/xhtml)/i.test(String(contentType || '')) &&
+  !/\.(?:html?|xhtml)$/i.test(String(filename || ''));
 const htmlLandingError = filename => failure(
   `The server returned a web page instead of ${filename}. The link may need a sign-in or a fresh download link from the site; open it in the browser and try again.`);
+const signInError = () => failure(
+  'This file needs a signed-in account with access to it (the server sent a sign-in page instead of the file). Open the link in the browser, sign in, and start the download from there so ST Download Manager can capture it, or share the file as anyone-with-the-link.');
+const isSignInUrl = value => {
+  try { return new URL(value).hostname.toLowerCase() === 'accounts.google.com'; }
+  catch { return false; }
+};
 
 export class DownloadEngine extends EventEmitter {
   constructor({ dataDirectory, downloadDirectory, tickMs = 500, allowPrivateHosts = false, inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS, socketTimeoutMs = null, gofileOptions = {}, driveOptions = {} }) {
@@ -409,13 +417,19 @@ export class DownloadEngine extends EventEmitter {
         headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
         info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
       }
-      if (htmlLanding(info.headers['content-type'], d.filename)) {
-        if (!isGofile) throw htmlLandingError(d.filename);
+      if (isSignInUrl(info.url)) throw signInError();
+      // Judge the HTML guard by the name the file will actually
+      // get (Content-Disposition), so a genuine page.html download
+      // whose link had no extension still works.
+      const expectedName = d.explicitFilename ? d.filename
+        : suggestedName(info.url, info.headers['content-disposition']);
+      if (htmlLanding(info.headers['content-type'], expectedName)) {
+        if (!isGofile) throw htmlLandingError(expectedName);
         // The session was not honoured (expired token, rotated secret):
         // establish a fresh one and probe exactly once more.
         headers = await this.gofile.authorize(d.url, cleanHeaders(d.headers), signal, { force: true });
         info = await probe(d.url, headers, signal, { allowPrivateHosts: this.allowPrivateHosts });
-        if (htmlLanding(info.headers['content-type'], d.filename)) throw htmlLandingError(d.filename);
+        if (htmlLanding(info.headers['content-type'], expectedName)) throw htmlLandingError(expectedName);
       }
     }
     const mime = String(info.headers['content-type'] || '');
@@ -619,6 +633,10 @@ export class DownloadEngine extends EventEmitter {
     // A range request answered with a full HTML page is a landing
     // page (session lost mid-download), not the file: never save it
     // under the file's name. Retrying re-authorizes from scratch.
+    if (isSignInUrl(response.finalUrl)) {
+      response.destroy();
+      throw signInError();
+    }
     if (htmlLanding(response.headers['content-type'], d.filename)) {
       response.destroy();
       throw htmlLandingError(d.filename);
@@ -1041,6 +1059,8 @@ export class DownloadEngine extends EventEmitter {
               (match[3] !== '*' && Number(match[3]) !== info.total)) { response.destroy(); throw failure('Server returned an inconsistent byte range.'); }
         }
         if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') { response.destroy(); throw failure('Server ignored identity encoding; refusing to save corrupt ranges.'); }
+        if (isSignInUrl(response.finalUrl)) { response.destroy(); throw signInError(); }
+        if (htmlLanding(response.headers['content-type'], d.filename)) { response.destroy(); throw htmlLandingError(d.filename); }
         const out = await fs.open(file, 'a');
         try {
           for await (const chunk of this.watched(response, signal)) {

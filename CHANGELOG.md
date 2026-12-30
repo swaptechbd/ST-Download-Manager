@@ -20,7 +20,10 @@ Google Drive links download properly. Name unchanged everywhere:
   private files the user can open in the browser download too.
 - **Clear Drive errors:** a private file without access, a
   quota-exceeded file, and a deleted file now fail with the real
-  reason instead of saving an HTML page as the file.
+  reason instead of saving an HTML page as the file. The HTML
+  guard now covers extensionless names too, so Google's sign-in
+  page can never be saved as `identifier`, `identifier.htm` or
+  `identifier.bin` again; a genuine `.html` download still works.
 - **Resume re-derives:** the stored download keeps the original
   Drive link, so resuming after a restart mints a fresh confirmed
   URL instead of depending on an expiring token.

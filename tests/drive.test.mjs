@@ -218,3 +218,77 @@ test('drive download resumes after a restart by re-deriving the direct URL', asy
   assert.equal(d.status, 'complete', d.error || '');
   assert.equal(sha(await fs.readFile(d.path)), sha(f.data));
 });
+
+test('private drive usercontent link without sign-in fails clearly and saves nothing', async t => {
+  const f = await driveFixture(t);
+  await f.engine.add({ url: `http://127.0.0.1:${f.port}/download?id=${PRIVATE_ID}&export=download&authuser=0` });
+  const d = f.engine.downloads[0];
+  await until(() => ['complete', 'error'].includes(d.status));
+  assert.equal(d.status, 'error');
+  assert.match(d.error, /signed-in account with access/);
+  const files = await fs.readdir(path.join(f.root, 'downloads')).catch(() => []);
+  assert.deepEqual(files, []);
+});
+
+// The user's exact symptom: Google's sign-in page saved as
+// "identifier" / "identifier.htm" / "identifier.bin" because the
+// derived filename had no binary extension for the old guard.
+test('sign-in HTML is never saved under an extensionless name', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'st-signin-guard-'));
+  const page = '<html><head><base href="https://accounts.google.com/v3/signin/identifierview"></head><body>Sign in</body></html>';
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/v3/signin/identifier')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(page) });
+      return res.end(req.method === 'HEAD' ? undefined : page);
+    }
+    res.writeHead(302, { location: '/v3/signin/identifier?continue=download' });
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const engine = await new DownloadEngine({
+    dataDirectory: path.join(root, 'state'),
+    downloadDirectory: path.join(root, 'downloads'),
+    tickMs: 30, allowPrivateHosts: true,
+  }).init();
+  t.after(async () => {
+    await engine.close().catch(() => {});
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await engine.add({ url: `http://127.0.0.1:${server.address().port}/download?id=whatever` });
+  const d = engine.downloads[0];
+  await until(() => ['complete', 'error'].includes(d.status));
+  assert.equal(d.status, 'error');
+  assert.match(d.error, /web page instead of identifier/);
+  const files = await fs.readdir(path.join(root, 'downloads')).catch(() => []);
+  assert.deepEqual(files, [], 'sign-in page must not be published under any name');
+});
+
+test('a genuine HTML file download still works', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'st-html-ok-'));
+  const page = '<html><body>real page</body></html>';
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(page),
+      'content-disposition': 'attachment; filename="page.html"' });
+    res.end(req.method === 'HEAD' ? undefined : page);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const engine = await new DownloadEngine({
+    dataDirectory: path.join(root, 'state'),
+    downloadDirectory: path.join(root, 'downloads'),
+    tickMs: 30, allowPrivateHosts: true,
+  }).init();
+  t.after(async () => {
+    await engine.close().catch(() => {});
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await engine.add({ url: `http://127.0.0.1:${server.address().port}/get?id=1` });
+  const d = engine.downloads[0];
+  await until(() => ['complete', 'error'].includes(d.status));
+  assert.equal(d.status, 'complete', d.error || '');
+  assert.equal(await fs.readFile(d.path, 'utf8'), page);
+});
